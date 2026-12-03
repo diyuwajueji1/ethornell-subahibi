@@ -642,7 +642,12 @@ fn read_int_args(
 fn read_string_z(buf: &[u8], offset: usize, encoding: &'static Encoding) -> Option<(String, usize)> {
     let rest = buf.get(offset..)?;
     let len = rest.iter().position(|byte| *byte == 0)?;
-    let (text, _) = encoding.decode_without_bom_handling(&rest[..len]);
+    let slice = &rest[..len];
+    let text = if slice.starts_with(b"\xef\xbb\xbf") {
+        encoding_rs::UTF_8.decode(slice).0
+    } else {
+        encoding.decode_without_bom_handling(slice).0
+    };
     Some((text.into_owned(), offset + len + 1))
 }
 

@@ -8697,6 +8697,9 @@ impl Vm {
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            return Ok(encoding_rs::UTF_8.decode(&bytes).0.into_owned());
+        }
         if let Some(encoding) = self.guest_string_encoding(ptr) {
             return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
         }
@@ -8848,6 +8851,9 @@ impl Vm {
     }
 
     fn decode_native_string_lossy(&self, bytes: &[u8]) -> String {
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            return encoding_rs::UTF_8.decode(bytes).0.into_owned();
+        }
         if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes).into_owned()
         } else {

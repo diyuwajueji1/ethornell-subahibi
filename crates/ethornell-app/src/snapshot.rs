@@ -46,6 +46,11 @@ fn resolve_glyph(font: &FontArc, ch: char) -> ResolvedGlyph<'_> {
         )
     });
     if resolved.missing {
+        tracing::warn!(
+            ch = %ch,
+            codepoint = format_args!("U+{:04X}", ch as u32),
+            "missing CPU text glyph"
+        );
         MISSING_GLYPHS.with(|missing| missing.set(true));
     }
     resolved

@@ -35,6 +35,9 @@ impl GuestStringBytes {
     }
 
     pub(super) fn decode(&self, limit: usize, system: &'static Encoding) -> String {
+        if self.bytes.starts_with(b"\xef\xbb\xbf") {
+            return UTF_8.decode(&self.bytes).0.into_owned();
+        }
         self.character_encoding(Some(limit), system)
             .encoding()
             .decode_without_bom_handling(&self.bytes)
