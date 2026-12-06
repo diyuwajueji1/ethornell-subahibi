@@ -20,8 +20,29 @@ ab_glyph.workspace = true
 ttf-parser.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColorSpace"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CAMetalLayer", "objc2-core-graphics"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSError", "NSGeometry", "NSObjCRuntime"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColor", "CGColorSpace"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSView", "NSWindow", "NSResponder", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-metal", "objc2-core-graphics", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 core-foundation = "0.10"
@@ -30,7 +51,7 @@ core-foundation = "0.10"
 wgpu = { workspace = true, features = ["webgl"] }
 web-sys = { version = "0.3", features = ["OffscreenCanvas"] }
 
-[target.'cfg(not(any(target_arch = "wasm32",target_os="vita",target_os="horizon")))'.dependencies.wgpu]
+[target.'cfg(not(any(target_arch = "wasm32",target_os="macos",target_os="vita",target_os="horizon")))'.dependencies.wgpu]
 workspace = true
 features = ["dx12", "metal", "vulkan", "gles", "webgpu"]
 
