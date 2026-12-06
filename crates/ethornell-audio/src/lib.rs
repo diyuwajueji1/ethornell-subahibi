@@ -14,6 +14,8 @@ pub mod pump;
 mod resample;
 #[cfg(not(target_arch = "wasm32"))]
 mod streamed;
+#[cfg(target_os = "macos")]
+mod macos_decoder;
 /// Desktop/mobile use cpal; web and native consoles pull the shared mixer.
 #[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "android", target_os = "ios")))]
 pub type PlatformBackend = DefaultBackend;
@@ -690,7 +692,36 @@ fn buriko_wave_loop_start(bytes: &[u8]) -> u64 {
 
 fn decode_static_sound(bytes: &[u8], settings: StaticSoundSettings) -> Result<StaticSoundData> {
     let payload = unwrap_buriko_wave_ogg(bytes).unwrap_or(bytes);
-    let mut data = StaticSoundData::from_cursor(Cursor::new(payload.to_vec()), settings)
+    #[cfg(target_os = "macos")]
+    let payload = if macos_decoder::is_vorbis(payload) {
+        match macos_decoder::VorbisDecoder::open(payload.to_vec()) {
+            Ok(mut decoder) => {
+                let frame_count = declared_frame_count(bytes).unwrap_or(decoder.frame_count);
+                match decoder.decode_exact(frame_count) {
+                    Ok(frames) => {
+                        return Ok(StaticSoundData {
+                            sample_rate: decoder.sample_rate,
+                            frames: frames.into(),
+                            settings,
+                        });
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "system Vorbis changed the sample count; using portable audio");
+                        decoder.into_payload()
+                    }
+                }
+            }
+            Err((payload, error)) => {
+                tracing::debug!(%error, "system Vorbis decoder unavailable; using portable audio");
+                payload
+            }
+        }
+    } else {
+        payload.to_vec()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let payload = payload.to_vec();
+    let mut data = StaticSoundData::from_cursor(Cursor::new(payload), settings)
         .map_err(|err| EthornellError::Other(format!("load audio bytes failed: {err}")))?;
     if let Some(frames) = declared_frame_count(bytes)
         && data.frames.len() > frames
@@ -910,6 +941,19 @@ mod tests {
 
     fn start_tone(audio: &mut AudioSystem<MockBackend>, channel: i32) {
         audio.start_static_sound(channel, tone_data()).unwrap();
+    }
+
+    #[test]
+    fn low_nonzero_gain_is_mixed_and_zero_mutes() {
+        let mut audio = mock_audio(128);
+        start_tone(&mut audio, 1);
+        process(&mut audio, 32);
+        audio.try_set_channel_volume(1, 1.0 / 128.0, 0).unwrap();
+        let quiet = process(&mut audio, 32);
+        assert!(quiet.last().unwrap().left.abs() > 0.0);
+        assert!(quiet.last().unwrap().left.abs() < 0.01);
+        audio.try_set_channel_volume(1, 0.0, 0).unwrap();
+        assert_eq!(process(&mut audio, 32).last().unwrap().left, 0.0);
     }
 
     #[test]

@@ -957,7 +957,7 @@ impl RuntimeTraceApi {
         else {
             return 0.0;
         };
-        native_mixer_volume([
+        self.native_channel_volume([
             // sub_494F50 applies 0 to every primary bank while minimized.
             if self.sound_minimize_muted {
                 0
@@ -1054,7 +1054,17 @@ impl RuntimeTraceApi {
     }
 
     fn native_sound_effective_volume(&self, channel: i32) -> f64 {
-        native_mixer_volume(self.native_sound_volume_factors(channel))
+        self.native_channel_volume(self.native_sound_volume_factors(channel))
+    }
+
+    fn native_channel_volume(&self, [primary, secondary, play, fade]: [u8; 4]) -> f64 {
+        if self.subahibi_volume_curve {
+            // The settings already express the primary bank as a linear gain.
+            // Keep the original composition of the runtime playback envelopes.
+            (f64::from(primary) / 128.0) * native_mixer_volume([128, secondary, play, fade])
+        } else {
+            native_mixer_volume([primary, secondary, play, fade])
+        }
     }
 
     fn apply_native_sound_volume(&mut self, channel: i32) {

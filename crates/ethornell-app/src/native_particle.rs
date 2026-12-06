@@ -7,17 +7,12 @@ pub(super) struct ParticleBank {
     pub frames: Vec<DecodedImage>,
     pub format: i32,
     pub speed: [i32; 2],
-    mips: Vec<Vec<Option<DecodedImage>>>,
+    mips: Vec<Vec<std::sync::OnceLock<Option<DecodedImage>>>>,
 }
 impl ParticleBank {
     pub fn new(frames: Vec<DecodedImage>, format: i32, speed: [i32; 2]) -> Self {
         let mips = (0..32)
-            .map(|shrink| {
-                frames
-                    .iter()
-                    .map(|image| scale_particle_frame(image, format, shrink))
-                    .collect()
-            })
+            .map(|_| (0..frames.len()).map(|_| std::sync::OnceLock::new()).collect())
             .collect();
         Self {
             frames,
@@ -542,9 +537,11 @@ impl Particle {
     }
     fn image(&self, shrink: i32, banks: &ParticleBanks) -> Option<DecodedImage> {
         fn scaled(bank: &ParticleBank, frame: i32, shrink: i32) -> Option<DecodedImage> {
+            let frame = (frame as u32 >> 16) as usize;
             bank.mips
                 .get(shrink as usize)?
-                .get((frame as u32 >> 16) as usize)?
+                .get(frame)?
+                .get_or_init(|| scale_particle_frame(&bank.frames[frame], bank.format, shrink))
                 .clone()
         }
         let primary = banks.primary.get(&(self.kind, self.bank))?;

@@ -2443,6 +2443,8 @@ fn placeholder_loaded_program(
 pub struct Vm {
     parallel_worker_index:Option<i32>,
     native_abi_profile: NativeAbiProfile,
+    subahibi_volume_curve: bool,
+    subahibi_config_fix: bool,
     modern_pointer_tags: bool,
     trace_id: u64,
     pending_host_request: Option<host_request::PendingHostRequest>,
@@ -3978,7 +3980,11 @@ impl Vm {
                 let found = if let Some(limit) = self.native_string_probe_limit() {
                     let system = self.system_encoding();
                     let kind = haystack.character_encoding(Some(limit), system);
-                    let needle_bytes = if haystack.encoding.is_some() || needle.encoding.is_some() {
+                    // Raw guest buffers can contain UTF-8 alongside CP932 script literals.
+                    let needle_bytes = if haystack.encoding.is_some()
+                        || needle.encoding.is_some()
+                        || kind == version_system::CharacterEncoding::Utf8
+                    {
                         needle.matching_bytes(kind, limit, system)
                     } else {
                         Some(Cow::Borrowed(needle.bytes.as_slice()))
@@ -4014,7 +4020,10 @@ impl Vm {
                     } else {
                         kind.encoding()
                     };
-                    let needle_bytes = if haystack.encoding.is_some() || needle.encoding.is_some() {
+                    let needle_bytes = if haystack.encoding.is_some()
+                        || needle.encoding.is_some()
+                        || kind == version_system::CharacterEncoding::Utf8
+                    {
                         needle.matching_bytes(kind, limit, system)
                     } else {
                         Some(Cow::Borrowed(needle.bytes.as_slice()))
@@ -5645,7 +5654,22 @@ impl Vm {
                 } else {
                     let text_encoding = self.graph_message_encoding(code, id);
                     self.normalize_graph_string_args(code, id)?;
-                    let call_stack = self.take_dispatch_call_frame(code, id)?;
+                    let mut call_stack = self.take_dispatch_call_frame(code, id)?;
+                    if self.subahibi_config_fix
+                        && (code, id, instruction.offset) == (0x90, 0x94, 0xa8)
+                        && self.program_name(program_index).split('#').next() == Some("sysprg.arc:environ._bp")
+                        && let [Value::Int(delay)] = call_stack.as_mut_slice()
+                    {
+                        // The five named settings are shifted to 15, 7, 5, 2
+                        // and 0 ms by environ. Keep Fast instant.
+                        *delay = match *delay {
+                            15 => 90,
+                            7 => 55,
+                            5 => 32,
+                            2 => 16,
+                            other => other,
+                        };
+                    }
                     let (mut result, mut call_stack, procedure_start, mut procedure_completion) =
                         if (code, id) == (0x90, 0x29) {
                             let points = self.read_spline_control_points(&call_stack)?;
@@ -6328,6 +6352,16 @@ impl Vm {
                 self.note_stub("opcode", code, 0);
                 return Err(VmError::UnsupportedInstruction(code));
             }
+        }
+        if self.subahibi_config_fix
+            && instruction.offset == 0x345
+            && instruction.opcode.code() == 0xed
+            && self.program_name(program_index).split('#').next() == Some("sysprg.arc:cnfgwnd._bp")
+        {
+            // This branch copies the confirmed 128-byte settings record back
+            // to global memory. Cancel bypasses the copy and must not save.
+            let saved = self.save_global_user_data(api);
+            tracing::info!(saved, "saved confirmed Subahibi configuration");
         }
         self.trim_operand_stack();
         self.pc = next_pc;
@@ -7080,6 +7114,14 @@ impl Vm {
     fn bp_frame_tag(&self) -> u32 { if self.modern_pointer_tags { 0x2000_0000 } else { FRAME_SEGMENT } }
     fn bp_code_tag(&self) -> u32 { if self.modern_pointer_tags { 0x1000_0000 } else { CODE_SEGMENT } }
 
+    pub fn enable_subahibi_config_fix(&mut self) {
+        self.subahibi_config_fix = true;
+    }
+
+    pub fn enable_subahibi_volume_curve(&mut self) {
+        self.subahibi_volume_curve = true;
+    }
+
     pub fn set_native_abi_profile(&mut self,profile:NativeAbiProfile) {
         self.native_abi_profile=profile;
         for task in &mut self.async_tasks {task.vm.set_native_abi_profile(profile);}
@@ -7802,10 +7844,14 @@ impl Vm {
             return Err(VmError::MemoryOutOfBounds { addr, size });
         }
         if end > self.memory.len() {
-            let grown = end
-                .next_power_of_two()
-                .max(INITIAL_MEMORY_SIZE)
-                .min(MAX_MEMORY_SIZE);
+            let grown = if cfg!(target_os = "macos") {
+                // Backing capacity can grow geometrically without touching
+                // all its pages. Commit writable bytes in 1 MiB increments.
+                end.next_multiple_of(1024 * 1024).max(INITIAL_MEMORY_SIZE)
+            } else {
+                end.next_power_of_two().max(INITIAL_MEMORY_SIZE)
+            }
+            .min(MAX_MEMORY_SIZE);
             self.memory.resize(grown, 0);
         }
         Ok(start..end)
@@ -8605,6 +8651,11 @@ impl Vm {
         };
         self.clear_shadow_values(ptr, size as usize);
         self.target_heap.free(ptr);
+        #[cfg(target_os = "macos")]
+        self.memory.discard_free_heap_pages(
+            LOCAL_MEMORY_BASE as usize + offset as usize,
+            size as usize,
+        );
         self.heap_free_blocks.push((offset, size));
         self.heap_free_blocks.sort_unstable_by_key(|block| block.0);
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.heap_free_blocks.len());
@@ -17217,6 +17268,26 @@ mod tests {
         assert!(!vm.mem_values.contains_key(&vm.value_key(0x0800_0118)));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_heap_reuses_reclaimed_pages_without_affecting_neighbors() {
+        let mut vm = Vm::new();
+        let left = vm.alloc_heap(4096);
+        let large = vm.alloc_heap(2 * 1024 * 1024);
+        let right = vm.alloc_heap(4096);
+        vm.write_int(left, 2, 0x1234_5678).unwrap();
+        vm.write_int(right, 2, 0x8765_4321).unwrap();
+        let range = vm.resolve_write_range(large, 2 * 1024 * 1024).unwrap();
+        vm.memory[range].fill(0xff);
+
+        assert!(vm.free_heap(large));
+        assert_eq!(vm.read_int(left, 2).unwrap(), 0x1234_5678);
+        assert_eq!(vm.read_int(right, 2).unwrap(), 0x8765_4321);
+        let reused = vm.alloc_heap(2 * 1024 * 1024);
+        let range = vm.resolve_range(reused, 2 * 1024 * 1024).unwrap();
+        assert!(vm.memory[range].iter().all(|&byte| byte == 0));
+    }
+
     #[test]
     fn native_heap_reuses_and_coalesces_freed_blocks() {
         let mut vm = Vm::new();
@@ -19835,6 +19906,38 @@ mod tests {
             .extend([Value::Str("Main".into()), Value::Str(":".into())]);
         vm.dispatch(&instruction, &mut TraceApi).unwrap();
         assert_eq!(vm.stack, [Value::Int(2), Value::Int(-1)]);
+    }
+
+    #[test]
+    fn modern_string_search_matches_untagged_cp932_against_utf8() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
+        let (haystack, needle, dst) = (0x100, 0x200, 0x300);
+        let needle_bytes = encoding_rs::SHIFT_JIS.encode("ｇ").0;
+        vm.write_raw_c_string_bytes(needle, &needle_bytes).unwrap();
+
+        let find = test_instruction(0, 0x66, "strfind", vec![0x66], Vec::new());
+        vm.write_raw_c_string_bytes(haystack, "前文".as_bytes()).unwrap();
+        vm.stack = vec![Value::Ptr(haystack), Value::Ptr(needle)];
+        vm.dispatch(&find, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int(-1)]);
+
+        let text = "\u{feff}前ｇ後";
+        vm.write_raw_c_string_bytes(haystack, text.as_bytes()).unwrap();
+        vm.stack = vec![Value::Ptr(haystack), Value::Ptr(needle)];
+        vm.dispatch(&find, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int("\u{feff}前".len() as i32)]);
+
+        let replace = test_instruction(0, 0x67, "strreplace", vec![0x67], Vec::new());
+        vm.stack = vec![
+            Value::Ptr(dst),
+            Value::Ptr(haystack),
+            Value::Ptr(needle),
+            Value::Str("X".into()),
+        ];
+        vm.dispatch(&replace, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int(1)]);
+        assert_eq!(vm.read_c_string_bytes(dst).unwrap(), "\u{feff}前X後".as_bytes());
     }
 
     #[test]

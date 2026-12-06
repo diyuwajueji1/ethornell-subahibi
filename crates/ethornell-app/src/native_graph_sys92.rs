@@ -114,6 +114,15 @@ impl RuntimeTraceApi {
                         ))));
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if self.queue_mac_bitmap_preload(&archive, &spec) {
+                    // Cache consumers resolve the request before reading it.
+                    call.complete_procedure(
+                        ethornell_vm::native_call::NativeProcedureClass::PreloadBitmap,
+                        1,
+                    );
+                    return Some(Ok(ethornell_vm::Value::None));
+                }
                 // sub_451010: each part file is taken from the DCCache or
                 // stored in it once loaded.
                 if self.graph_dc_cache.is_some() {
@@ -133,14 +142,8 @@ impl RuntimeTraceApi {
                     }
                 }
                 let loaded = self.load_graph_image_resource_target(None, &archive, &spec);
-                let key = format!("{archive}:{spec}");
-                if loaded && let Some(image) = self.graph_images.get(&key) {
-                    let format = self.graph_image_formats.get(&key).copied().unwrap_or(2);
-                    let bytes = crate::preload_image_buffer(image, format);
-                    let archive_key = (!archive.starts_with('0')).then(|| archive.to_ascii_lowercase());
-                    self.graph_blob_cache
-                        .entry((archive_key, spec.to_ascii_lowercase()))
-                        .or_insert(bytes);
+                if loaded {
+                    self.cache_bitmap_preload(&archive, &spec);
                 }
                 tracing::debug!(archive, spec, loaded, "Graph92PreloadBitmap");
                 call.complete_procedure(
@@ -153,6 +156,8 @@ impl RuntimeTraceApi {
                 // sub_450940 empties the whole store: Graph92:14 preloads
                 // and Graph90:C6 registrations alike.
                 self.graph_blob_cache.clear();
+                #[cfg(target_os = "macos")]
+                self.mac_bitmap_prefetch.clear();
                 ethornell_vm::Value::None
             }
             0x18 => {

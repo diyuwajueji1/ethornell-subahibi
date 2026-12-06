@@ -203,6 +203,37 @@ impl VmMemory {
         }
         self.bytes.resize(len, value);
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn discard_free_heap_pages(&mut self, offset: usize, bytes: usize) {
+        const MIN_DISCARD: usize = 1024 * 1024;
+        if bytes < MIN_DISCARD || offset < super::HEAP_MEMORY_BASE {
+            return;
+        }
+        let Some(end) = offset.checked_add(bytes).filter(|&end| end <= self.bytes.len()) else {
+            return;
+        };
+        static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let page = *PAGE_SIZE.get_or_init(|| {
+            let result = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            usize::try_from(result).ok().filter(|&size| size.is_power_of_two()).unwrap_or(0)
+        });
+        if page == 0 {
+            return;
+        }
+        let base = self.bytes.as_mut_ptr();
+        let first = (base as usize + offset).next_multiple_of(page) - base as usize;
+        let last = (base as usize + end) / page * page - base as usize;
+        if first >= last {
+            return;
+        }
+        // SAFETY: only full pages inside a deallocated guest heap block are
+        // discarded. The allocation itself remains live, and alloc_heap
+        // explicitly zeros its bytes before publishing any reused address.
+        unsafe {
+            libc::madvise(base.add(first).cast(), last - first, libc::MADV_FREE);
+        }
+    }
+
     pub(crate) fn local_bounds(&self) -> [usize; 2] {
         self.local_bounds
     }

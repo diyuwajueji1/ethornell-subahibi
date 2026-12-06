@@ -24,6 +24,11 @@ impl RuntimeFlashRegistry {
     pub(crate) fn start(&mut self, bitmap: i32) -> i32 {
         if !(0..0x4000).contains(&bitmap) { 4 } else { 1 }
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_running_control(&self) -> bool {
+        false
+    }
+
     pub(crate) fn tick(&mut self, _elapsed: u64) {}
     pub(crate) fn capture_and_release(&mut self, bitmap: i32) -> (i32, Option<DecodedImage>) {
         (self.start(bitmap), None)

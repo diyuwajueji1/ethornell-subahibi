@@ -14,6 +14,10 @@ pub use shared::{
 pub type TextureId = u64;
 #[cfg(not(any(feature = "native-gpu", target_os = "vita", target_os = "horizon")))]
 mod wgpu_renderer;
+#[cfg(all(target_os = "macos", not(feature = "native-gpu")))]
+mod screen_filter;
+#[cfg(all(target_os = "macos", not(feature = "native-gpu")))]
+pub use screen_filter::ScreenFilter;
 #[cfg(not(any(feature = "native-gpu", target_os = "vita", target_os = "horizon")))]
 pub use wgpu_renderer::Renderer;
 #[cfg(any(feature = "native-gpu", target_os = "vita", target_os = "horizon"))]

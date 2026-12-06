@@ -253,6 +253,11 @@ fn sample_natural_cubic(values: &[f64], normalized: f64) -> f64 {
 }
 
 impl RuntimeTraceApi {
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_visible_particle_screen(&self) -> bool {
+        self.native_effect.particle_screens.keys().any(|&handle| self.graph_object_is_drawable(handle))
+    }
+
     pub(super) fn tick_native_effect_state(&mut self, elapsed_ms: u64) {
         let mut state = std::mem::take(&mut self.native_effect);
         let now = self.engine_time_ms as u32;

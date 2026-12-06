@@ -95,6 +95,11 @@ impl TimelineSystem {
         self.timelines.contains_key(&handle)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_active_timeline(&self) -> bool {
+        self.timelines.values().any(|timeline| timeline.enabled && !timeline.finished)
+    }
+
     pub(crate) fn tick(&mut self) -> Vec<i32> {
         let mut finished = Vec::new();
         for timeline in self.timelines.values_mut() {

@@ -10,6 +10,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::monitor::Fullscreen;
 use winit::window::{Window, WindowAttributes, WindowId};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowExtMacOS;
+
+#[cfg(target_os = "macos")]
+#[path = "mac_tools.rs"]
+mod mac_tools;
 
 struct Graphics {
     renderer: Renderer<'static>,
@@ -21,6 +27,15 @@ struct Graphics {
     fitted_game_size: Option<(i32, i32)>,
     /// Last time monitor geometry/refresh rate was polled from the OS.
     last_monitor_sync: Option<Instant>,
+    scheduled_redraw: bool,
+    occluded: bool,
+    edge_to_edge: bool,
+    #[cfg(target_os = "macos")]
+    tools: Option<objc2::rc::Retained<mac_tools::MacTools>>,
+    #[cfg(target_os = "macos")]
+    wake_reason: &'static str,
+    #[cfg(target_os = "macos")]
+    last_inspection: Option<Instant>,
 }
 
 struct WindowApp {
@@ -44,6 +59,8 @@ struct WindowApp {
     trackpad_scroll: TrackpadScroll,
     /// Alt is held: keys go out as WM_SYSKEYDOWN/WM_SYSKEYUP.
     alt_held: bool,
+    mac_modifiers: winit::keyboard::ModifiersState,
+    mac_shortcut_keys: BTreeSet<KeyCode>,
     failure: Arc<Mutex<Option<String>>>,
     font: ab_glyph::FontArc,
 }
@@ -136,6 +153,8 @@ impl ApplicationHandler for WindowApp {
             input_script,
             trackpad_scroll,
             alt_held,
+            mac_modifiers,
+            mac_shortcut_keys,
             failure,
             ..
         } = self;
@@ -147,6 +166,15 @@ impl ApplicationHandler for WindowApp {
             presenter,
             fitted_game_size,
             last_monitor_sync,
+            scheduled_redraw,
+            occluded,
+            edge_to_edge,
+            #[cfg(target_os = "macos")]
+            tools,
+            #[cfg(target_os = "macos")]
+            wake_reason,
+            #[cfg(target_os = "macos")]
+            last_inspection,
         }) = graphics.as_mut()
         else {
             return;
@@ -171,6 +199,15 @@ impl ApplicationHandler for WindowApp {
                     runtime.api.window_surface_height = size.height.min(i32::MAX as u32) as i32;
                 }
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                renderer.invalidate_presentation();
+            }
+            WindowEvent::Occluded(hidden) => {
+                *occluded = hidden;
+                if !hidden {
+                    renderer.invalidate_presentation();
+                }
+            }
             WindowEvent::Moved(position) => {
                 *last_monitor_sync = None;
                 // WM_WINDOWPOSCHANGING: while Sys81:65 is set, a windowed game
@@ -178,7 +215,7 @@ impl ApplicationHandler for WindowApp {
                 // (sub_461B40).
                 if let Some(runtime) = runtime.as_ref()
                     && runtime.api.window_center_lock != 0
-                    && window.fullscreen().is_none()
+                    && !window_is_fullscreen(window.as_ref())
                     && let Some(monitor) = window.current_monitor()
                     && let Some(mode) = monitor.current_video_mode()
                 {
@@ -192,9 +229,14 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if focused {
+                    renderer.invalidate_presentation();
+                }
                 // Alt+Tab away delivers the Alt release to the other window,
                 // so a stale flag would turn the next Enter into Alt+Enter.
                 *alt_held = false;
+                *mac_modifiers = winit::keyboard::ModifiersState::empty();
+                mac_shortcut_keys.clear();
                 if let Some(runtime) = runtime.as_mut() {
                     runtime
                         .api
@@ -263,6 +305,9 @@ impl ApplicationHandler for WindowApp {
                     );
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                *mac_modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -274,6 +319,30 @@ impl ApplicationHandler for WindowApp {
                     },
                 ..
             } => {
+                if cfg!(target_os = "macos")
+                    && let Some(shortcut) = mac_window_shortcut(code, *mac_modifiers)
+                {
+                    mac_shortcut_keys.insert(code);
+                    if !repeat {
+                        match shortcut {
+                            MacWindowShortcut::Close => {
+                                if runtime.as_mut().is_none_or(|rt| rt.api.handle_host_window_close("window")) {
+                                    target.exit();
+                                }
+                            }
+                            MacWindowShortcut::Minimize => window.set_minimized(true),
+                            MacWindowShortcut::ToggleFullscreen => {
+                                if let Some(rt) = runtime.as_mut() {
+                                    toggle_native_display_mode(&mut rt.api);
+                                } else {
+                                    window.set_fullscreen(window.fullscreen().is_none()
+                                        .then(|| Fullscreen::Borderless(window.current_monitor())));
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
                     *alt_held = true;
                 }
@@ -312,6 +381,9 @@ impl ApplicationHandler for WindowApp {
                     },
                 ..
             } => {
+                if mac_shortcut_keys.remove(&code) {
+                    return;
+                }
                 let system = *alt_held || code == KeyCode::F10;
                 if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
                     *alt_held = false;
@@ -447,6 +519,12 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if !std::mem::take(scheduled_redraw) {
+                    #[cfg(target_os = "macos")]
+                    { *wake_reason = "window invalidation"; }
+                    tracing::trace!("window system requested a redraw");
+                    renderer.invalidate_presentation();
+                }
                 *frame_index = frame_index.saturating_add(1);
                 // Advance the pause-adjusted engine clock by the real elapsed
                 // milliseconds, but execute exactly one cooperative scheduler
@@ -530,7 +608,11 @@ impl ApplicationHandler for WindowApp {
                         target.exit();
                         return;
                     }
-                    renderer.set_presentation_scale(runtime.api.presentation_scale());
+                    renderer.set_presentation_scale(if *edge_to_edge && runtime.api.window_mode != 0 {
+                        ethornell_render::PresentationScale::Fit
+                    } else {
+                        runtime.api.presentation_scale()
+                    });
                     if runtime.api.screen_width > 0 && runtime.api.screen_height > 0 {
                         renderer.set_virtual_size(
                             runtime.api.screen_width as f32,
@@ -581,6 +663,17 @@ impl ApplicationHandler for WindowApp {
                         window.set_outer_position(PhysicalPosition::new(x as f64, y as f64).into());
                     }
                     if let Some(fullscreen) = runtime.api.pending_fullscreen.take() {
+                        #[cfg(target_os = "macos")]
+                        if *edge_to_edge
+                            && window.fullscreen().is_none()
+                        {
+                            window.set_simple_fullscreen(fullscreen);
+                            let active = window.simple_fullscreen();
+                            if active == fullscreen {
+                                let size = window.surface_size();
+                                tracing::info!(fullscreen, ?size, "Mac edge-to-edge presentation");
+                            }
+                        }
                         // dword_50721C (Sys81:62): 1 takes the adapter of the
                         // window's monitor (sub_45EA30), 0 adapter 0.
                         let monitor = if runtime.api.window_monitor_adapter_mode == 1 {
@@ -588,7 +681,9 @@ impl ApplicationHandler for WindowApp {
                         } else {
                             window.primary_monitor()
                         };
-                        window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(monitor)));
+                        if !*edge_to_edge || window_is_fullscreen(window.as_ref()) != fullscreen {
+                            window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(monitor)));
+                        }
                     }
                     if runtime.api.window_mode == 0 {
                         if let Some((width, height)) = runtime.api.pending_window_size.take() {
@@ -765,23 +860,47 @@ impl ApplicationHandler for WindowApp {
                 if let Some(runtime) = runtime.as_mut() {
                     runtime.api.performance_profile.end(changed);
                 }
-                window.pre_present_notify();
-                match renderer.render() {
-                    Ok(()) => {
-                        if let Some(runtime) = runtime.as_mut() {
-                            runtime.api.presentation_state = runtime
-                .api
-                .clock_base_ms
-                .wrapping_add(runtime.api.engine_time_ms as u32) as i32;
-                        }
-                    }
-                    Err(err) => {
+                if !cfg!(target_os = "macos") || (!*occluded && renderer.needs_present()) {
+                    window.pre_present_notify();
+                    if let Err(err) = renderer.render() {
                         tracing::error!(%err, "render failed");
                         if let Ok(mut slot) = failure.lock() {
                             *slot = Some(err.to_string());
                         }
                         target.exit();
+                        return;
                     }
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(tools) = tools.as_ref()
+                    && tools.visible()
+                    && last_inspection.is_none_or(|last| frame_now.duration_since(last) >= Duration::from_millis(250))
+                {
+                    *last_inspection = Some(frame_now);
+                    tools.update(|| {
+                        let (submits, presents) = renderer.presentation_counts();
+                        let report = runtime.as_ref().and_then(|rt| rt.last_report.as_ref());
+                        let description = report.map_or_else(|| "Waiting for script".into(), |report| {
+                            format!("{}   Offset {:?}   {:?}\nStack entries: {}", report.program, report.offset,
+                                report.stop_reason, runtime.as_ref().unwrap().vm.stack.len())
+                        });
+                        let scene = if changed {
+                            if runtime.as_ref().and_then(|rt| rt.api.active_global_movie_handle()).is_some() {
+                                "video sample"
+                            } else { "scene changed" }
+                        } else { "scene retained" };
+                        let (layers, encoding) = runtime.as_ref().map_or((0, "—"), |rt|
+                            (rt.api.graph_layers.len(), rt.encoding.scenario().name()));
+                        let memory = mac_tools::MacTools::physical_footprint_mib()
+                            .map_or_else(|| "—".into(), |mib| format!("{mib} MiB"));
+                        format!("{description}\n{wake_reason} · {scene}\nVM ticks: {}    GPU submits: {submits}    Presents: {presents}\nLayers: {layers}    Encoding: {encoding}    RAM: {memory}\nLast host step: {raw_elapsed_ms} ms", *frame_index)
+                    });
+                }
+                if let Some(runtime) = runtime.as_mut() {
+                    runtime.api.presentation_state = runtime
+                        .api
+                        .clock_base_ms
+                        .wrapping_add(runtime.api.engine_time_ms as u32) as i32;
                 }
             }
             _ => {}
@@ -790,18 +909,168 @@ impl ApplicationHandler for WindowApp {
 
     fn about_to_wait(&mut self, target: &dyn ActiveEventLoop) {
         let now = Instant::now();
-        if let Some(graphics) = self.graphics.as_ref() {
-            if now >= self.next_frame {
-                graphics.window.request_redraw();
-                // Keep the native 16 ms phase instead of accumulating render-time drift.
-                while self.next_frame <= now {
-                    self.next_frame += Duration::from_millis(NATIVE_TICK_MS);
+        if let Some(graphics) = self.graphics.as_mut() {
+            let last_update =
+                self.host_clock_origin + Duration::from_millis(self.last_engine_clock_ms);
+            #[cfg(target_os = "macos")]
+            let quiet_interval = self
+                .runtime
+                .as_ref()
+                .filter(|_| self.input_script.as_ref().is_none_or(HeadlessInputScript::is_finished))
+                .and_then(RuntimeEngine::quiet_dialogue_interval);
+            #[cfg(not(target_os = "macos"))]
+            let quiet_interval = None;
+
+            let mut deadline = next_window_update(
+                self.next_frame,
+                last_update,
+                quiet_interval.map(|(interval, _)| interval),
+                &self.pending_input_events,
+            );
+            if now >= deadline {
+                if !graphics.scheduled_redraw {
+                    let reason = if !self.pending_input_events.is_empty() {
+                        "input"
+                    } else if let Some((_, reason)) = quiet_interval {
+                        reason
+                    } else {
+                        "active runtime"
+                    };
+                    #[cfg(target_os = "macos")]
+                    { graphics.wake_reason = reason; }
+                    tracing::trace!(quiet = quiet_interval.is_some(), reason, "scheduled window tick");
+                    graphics.scheduled_redraw = true;
+                    graphics.window.request_redraw();
                 }
+                // Keep the native 16 ms phase instead of accumulating render-time drift.
+                if quiet_interval.is_some() {
+                    self.next_frame = now + Duration::from_millis(NATIVE_TICK_MS);
+                } else {
+                    while self.next_frame <= now {
+                        self.next_frame += Duration::from_millis(NATIVE_TICK_MS);
+                    }
+                }
+                deadline = self.next_frame;
             }
-            target.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+            target.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             target.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacWindowShortcut {
+    Close,
+    Minimize,
+    ToggleFullscreen,
+}
+
+fn mac_window_shortcut(
+    key: KeyCode,
+    mods: winit::keyboard::ModifiersState,
+) -> Option<MacWindowShortcut> {
+    use winit::keyboard::ModifiersState as M;
+    match key {
+        KeyCode::KeyW if mods == M::META => Some(MacWindowShortcut::Close),
+        KeyCode::KeyM if mods == M::META => Some(MacWindowShortcut::Minimize),
+        KeyCode::KeyF if mods == M::META | M::CONTROL => Some(MacWindowShortcut::ToggleFullscreen),
+        _ => None,
+    }
+}
+
+fn window_is_fullscreen(window: &dyn Window) -> bool {
+    #[cfg(target_os = "macos")]
+    if window.simple_fullscreen() {
+        return true;
+    }
+    window.fullscreen().is_some()
+}
+
+#[cfg(target_os = "macos")]
+impl RuntimeEngine {
+    fn quiet_dialogue_interval(&self) -> Option<(Duration, &'static str)> {
+        use ethornell_vm::{VmProcedureReport, VmStopReason};
+
+        let report = self.last_report.as_ref()?;
+        let Some(VmProcedureReport::DspMsg {
+            auto_deadline_tick: None,
+            end_wait_policy,
+            ..
+        }) = report.thread.current_procedure else {
+            return None;
+        };
+        let api = &self.api;
+        if report.stop_reason != VmStopReason::WaitingForInputOrTime
+            || report.steps != 0
+            || end_wait_policy == 0
+            || !api.native_message_active
+            || api.text_runtime.is_animating()
+            || api.graph_defaults.message_delay_enabled
+            || api.graph_defaults.text_animation.auto_advance_enabled
+            || api.scenario_skip_mode
+            || !api.input_physically_held.is_empty()
+            || api.mouse_pressed
+            || api.cursor_motion.is_some()
+            || !api.queued_system_events.is_empty()
+            || !api.audio_requests.is_empty()
+            || api.has_active_graph_animation()
+            || !api.native_control_last_poll_ms.is_empty()
+            || api.timelines.has_active_timeline()
+            || api.graph_effects.has_playing_movie()
+            || api.graph_flash_controls.has_running_control()
+            || api.has_visible_particle_screen()
+            || api.bgm_play_ramps.iter().chain(&api.bgm_fade_ramps).any(Option::is_some)
+            || api.sound_fade_ramps.iter().any(Option::is_some)
+        {
+            return None;
+        }
+
+        // Keep servicing background script threads. Stay below the native
+        // jump threshold so quiet ticks still advance engine time.
+        let mut interval = 80.min(u64::from(self.vm.clock_jump_threshold_ms()) / 2);
+        if let Some(caret) = api.message_caret {
+            let now = api.clock_base_ms.wrapping_add(api.engine_time_ms as u32);
+            let elapsed = now.wrapping_sub(caret.shown_at);
+            let delay = api.graph_defaults.caret_frame_delay_ms.max(0) as u32;
+            let remaining = u64::from(delay.saturating_sub(elapsed));
+            if delay != 0 && remaining < interval {
+                return Some((Duration::from_millis(remaining.max(1)), "dialogue caret"));
+            }
+            if delay == 0 {
+                interval = NATIVE_TICK_MS;
+            }
+        }
+        (interval > NATIVE_TICK_MS)
+            .then(|| (Duration::from_millis(interval), "background script service"))
+    }
+}
+
+fn next_window_update(
+    frame_deadline: Instant,
+    last_update: Instant,
+    quiet_interval: Option<Duration>,
+    pending_input: &VecDeque<RuntimeInputEvent>,
+) -> Instant {
+    if let Some(interval) = quiet_interval {
+        let interval = if pending_input.is_empty() {
+            interval
+        } else {
+            // Wake for hover hit testing as well as clicks and keys.
+            interval.min(Duration::from_millis(NATIVE_TICK_MS / 2))
+        };
+        return last_update + interval;
+    }
+    if cfg!(target_os = "macos")
+        && pending_input
+            .iter()
+            .any(|event| !matches!(event, RuntimeInputEvent::MouseMove { .. }))
+    {
+        // A button, key, or wheel can wake the update before the next display
+        // deadline. Bound extra ticks during rapid input or key repeat.
+        frame_deadline.min(last_update + Duration::from_millis(NATIVE_TICK_MS / 2))
+    } else {
+        frame_deadline
     }
 }
 
@@ -819,9 +1088,26 @@ impl WindowApp {
             .create_window(attributes)
             .map_err(|err| EthornellError::Other(format!("window init failed: {err}")))?
             .into();
+        let edge_to_edge = cfg!(target_os = "macos")
+            && std::env::var("ETHORNELL_MAC_EDGE_TO_EDGE").as_deref() == Ok("1");
+        #[cfg(target_os = "macos")]
+        if edge_to_edge {
+            window.set_borderless_game(true);
+        }
         let mut renderer =
             pollster::block_on(Renderer::new_with_font(window.clone(), self.font.clone()))?;
         if let Some(runtime) = self.runtime.as_mut() {
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            {
+                runtime.api.gpu_movie_enabled = std::env::var_os("ETHORNELL_MAC_CPU_MOVIE").is_none();
+                runtime.api.metal_scene_filters = renderer.supports_screen_filters()
+                    && std::env::var_os("ETHORNELL_MAC_CPU_FILTERS").is_none();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                runtime.api.mac_async_bitmap_preload =
+                    std::env::var_os("ETHORNELL_MAC_SYNC_BITMAP_PRELOAD").is_none();
+            }
             runtime.api.display_adapter_description = renderer.adapter_name().to_owned();
             let size = window.surface_size();
             runtime.api.window_surface_width = size.width.min(i32::MAX as u32) as i32;
@@ -841,6 +1127,17 @@ impl WindowApp {
             presenter: frame_presenter::GpuPresenter::default(),
             fitted_game_size: None,
             last_monitor_sync: None,
+            scheduled_redraw: false,
+            occluded: false,
+            edge_to_edge,
+            #[cfg(target_os = "macos")]
+            tools: mac_tools::MacTools::install(self.runtime.as_ref().and_then(|runtime|
+                crate::mac_storage::Storage::for_game(&runtime.api.manager, &runtime.api.native_root).ok()
+            )),
+            #[cfg(target_os = "macos")]
+            wake_reason: "startup",
+            #[cfg(target_os = "macos")]
+            last_inspection: None,
         })
     }
 }
@@ -864,6 +1161,42 @@ fn fitted_window_size(game: (u32, u32), screen: Option<(f64, f64)>) -> (f64, f64
 mod fitted_window_tests {
     use super::fitted_window_size;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_input_wakes_before_the_periodic_tick_without_waking_for_motion() {
+        use super::{next_window_update, Duration, Instant, RuntimeInputEvent, VecDeque};
+
+        let start = Instant::now();
+        let tick = start + Duration::from_millis(16);
+        let mut events = VecDeque::from([RuntimeInputEvent::MouseMove { x: 10.0, y: 10.0 }]);
+        assert_eq!(next_window_update(tick, start, None, &events), tick);
+
+        events.push_back(RuntimeInputEvent::MousePress { x: 10.0, y: 10.0 });
+        events.push_back(RuntimeInputEvent::MouseRelease { x: 10.0, y: 10.0 });
+        assert_eq!(next_window_update(tick, start, None, &events), start + Duration::from_millis(8));
+        assert_eq!(events.len(), 3);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quiet_dialogue_serves_background_work_and_wakes_for_pointer_input() {
+        use super::{next_window_update, Duration, Instant, RuntimeInputEvent, VecDeque};
+
+        let start = Instant::now();
+        let tick = start + Duration::from_millis(16);
+        let idle = Some(Duration::from_millis(80));
+        let mut events = VecDeque::new();
+        assert_eq!(
+            next_window_update(tick, start, idle, &events),
+            start + Duration::from_millis(80)
+        );
+        events.push_back(RuntimeInputEvent::MouseMove { x: 10.0, y: 10.0 });
+        assert_eq!(
+            next_window_update(tick, start, idle, &events),
+            start + Duration::from_millis(8)
+        );
+    }
+
     #[test]
     fn the_window_takes_the_game_size_when_it_fits() {
         assert_eq!(
@@ -885,11 +1218,10 @@ mod fitted_window_tests {
 
 impl Drop for WindowApp {
     fn drop(&mut self) {
-        let runtime = &self.runtime;
-
-        if let Some(runtime) = runtime.as_ref() {
+        if let Some(runtime) = self.runtime.as_mut() {
             runtime.api.write_call_coverage_if_requested();
             if let Some(path) = std::env::var_os("ETHORNELL_GUI_SNAPSHOT").map(PathBuf::from) {
+                runtime.api.refresh_native_filters();
                 match snapshot::write_runtime_snapshot(&runtime.api, &path) {
                     Ok(()) => tracing::info!(
                         path = %path.display(),
@@ -947,6 +1279,8 @@ pub(super) fn run_window(
         input_script: HeadlessInputScript::from_env(),
         trackpad_scroll: TrackpadScroll::default(),
         alt_held: false,
+        mac_modifiers: winit::keyboard::ModifiersState::empty(),
+        mac_shortcut_keys: BTreeSet::new(),
         failure: failure.clone(),
         font,
     };

@@ -327,9 +327,9 @@ pub(crate) fn compose_global_movie_frame(api: &RuntimeTraceApi) -> DecodedImage 
         *pixel = [0, 0, 0, 255];
     }
     if let Some(item) = api.directshow_movie_draw_item()
-        && let Some(source) = api.graph_images.get(&item.key)
+        && let Some(source) = api.movie_image_for_snapshot(&item.key)
     {
-        composite_runtime_item(&mut out, source, &item);
+        composite_runtime_item(&mut out, &source, &item);
     }
     out
 }
@@ -426,11 +426,11 @@ pub(crate) fn compose_runtime_region(
         .into_iter()
         .filter(|item| maximum_priority.is_none_or(|maximum| item.z <= maximum));
     for item in backgrounds.into_iter().chain(others) {
-        let Some(src) = api.graph_images.get(&item.key) else {
+        let Some(src) = api.graph_image_for_cpu(&item.key) else {
             continue;
         };
         let item = translated_item(item, origin);
-        composite_runtime_item(&mut out, src, &item);
+        composite_runtime_item(&mut out, &src, &item);
     }
 
     if include_text && std::env::var_os("ETHORNELL_SNAPSHOT_HIDE_TEXT").is_none() {
@@ -471,10 +471,10 @@ pub(crate) fn compose_runtime_region(
     // is not part of the object list, so a bounded capture leaves it out.
     if maximum_priority.is_none()
         && let Some(item) = api.directshow_movie_draw_item()
-        && let Some(src) = api.graph_images.get(&item.key)
+        && let Some(src) = api.movie_image_for_snapshot(&item.key)
     {
         let item = translated_item(item, origin);
-        composite_runtime_item(&mut out, src, &item);
+        composite_runtime_item(&mut out, &src, &item);
     }
 
     out
@@ -602,10 +602,10 @@ pub(crate) fn compose_graph_object(
         .collect::<Vec<_>>();
     draw_items.sort_by_key(crate::graph::native_draw_order);
     for item in draw_items {
-        let Some(source) = api.graph_images.get(&item.key) else {
+        let Some(source) = api.graph_image_for_cpu(&item.key) else {
             continue;
         };
-        composite_runtime_item(&mut out, source, &item);
+        composite_runtime_item(&mut out, &source, &item);
     }
 
     for node in selected_text.into_iter().flat_map(|n| api.presentation_text_nodes(n)) {

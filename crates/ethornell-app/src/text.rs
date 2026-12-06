@@ -163,6 +163,7 @@ impl Default for TextState {
 /// text already there, so a line can be extended in parts.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MessagePage {
+    font_scale: f32,
     origin_x: f32,
     origin_y: f32,
     /// The parsed, unwrapped text of every message drawn on the page.
@@ -1209,6 +1210,7 @@ impl RuntimeTraceApi {
         window: i32,
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
+        dialogue: bool,
     ) -> (TextState, ParsedMessageMarkup, usize) {
         let text = match text.rfind('\x0c') {
             Some(page_feed) => {
@@ -1218,6 +1220,12 @@ impl RuntimeTraceApi {
             None => text,
         };
         let mut state = self.window_text_state(Some(window));
+        let font_scale = if dialogue {
+            self.dialogue_font_scale
+        } else {
+            self.message_pages.get(&window).map_or(1.0, |page| page.font_scale)
+        };
+        state.font_size = (state.font_size * font_scale).max(1.0);
         // `92:9F` stores dword_507650; -1 leaves link glyphs uncoloured.
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
@@ -1257,6 +1265,7 @@ impl RuntimeTraceApi {
         self.message_pages.insert(
             window,
             MessagePage {
+                font_scale,
                 origin_x: state.x,
                 origin_y: state.y,
                 markup,
@@ -1431,7 +1440,7 @@ impl RuntimeTraceApi {
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) -> String {
-        let (state, parsed, committed_chars) = self.continue_message_page(window, text, encoding);
+        let (state, parsed, committed_chars) = self.continue_message_page(window, text, encoding, false);
         let drawn = parsed.text.chars().skip(committed_chars).collect();
         let page_chars = parsed.text.chars().count();
         self.native_message_surface_target = Some(window);
@@ -1556,7 +1565,7 @@ impl RuntimeTraceApi {
         encoding: Option<&'static encoding_rs::Encoding>,
     ) -> i32 {
         let (state, parsed, committed_chars) = match target_surface {
-            Some(window) => self.continue_message_page(window, &text, encoding),
+            Some(window) => self.continue_message_page(window, &text, encoding, true),
             None => {
                 let state = self.window_text_state(None);
                 let parsed = self.parse_message_with_registry(&text, &state);

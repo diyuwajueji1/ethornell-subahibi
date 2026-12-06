@@ -110,6 +110,11 @@ impl HeadlessInputScript {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.actions.is_empty() && self.wait_remaining == 0 && self.queued_release.is_none()
+    }
+
     pub fn tick(&mut self) -> Option<HeadlessInputEvent> {
         if let Some(event) = self.queued_release.take() {
             return Some(event);

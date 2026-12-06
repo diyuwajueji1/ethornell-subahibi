@@ -232,6 +232,11 @@ impl RuntimeFlashRegistry {
     /// Advance all active SWFs using the native engine's elapsed tick. The target
     /// ActiveX control owns its live surface until command 33, so no BGI bitmap is
     /// updated here; the final frame is copied by `capture_and_release`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_running_control(&self) -> bool {
+        self.controls.values().any(|control| control.started && !control.failed)
+    }
+
     pub(crate) fn tick(&mut self, elapsed_ms: u64) {
         if elapsed_ms == 0 {
             return;

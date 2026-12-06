@@ -375,9 +375,79 @@ impl RuntimeTraceApi {
         self.store_graph_image(key.clone(), blank(w, h));
         self.install_native_map_filter_layer(object, key, w, h);
         self.set_graph_object_draw_enabled_raw(object, true);
-        self.refresh_native_filters();
+        self.refresh_presented_native_filters();
         Ok(())
     }
+    pub(super) fn refresh_presented_native_filters(&mut self) {
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if self.metal_scene_filters && !self.native_filters.is_empty() {
+            self.flush_native_backml();
+            if self.metal_filter_specs(&self.graph_output_draw_items()).is_some() {
+                return;
+            }
+        }
+        self.refresh_native_filters();
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    pub(super) fn metal_filter_specs(
+        &self,
+        items: &[RuntimeGraphDrawItem],
+    ) -> Option<Vec<(String, ethornell_render::ScreenFilter, Option<String>)>> {
+        if !self.metal_scene_filters || self.native_filters.is_empty() {
+            return None;
+        }
+        let (width, height) = snapshot::runtime_frame_size(self);
+        let mut filters = Vec::new();
+        for item in items {
+            let Some(object) = item.owner_object else {
+                continue;
+            };
+            if self.native_effector_rasters.contains_key(&object)
+                || item.key.starts_with("runtime:landscape:")
+            {
+                // Destination-reading CPU effects must see the full filter chain.
+                return None;
+            }
+            let Some(state) = self.native_filters.get(&object) else {
+                continue;
+            };
+            if (item.x, item.y, item.width, item.height) != (0.0, 0.0, width as f32, height as f32)
+                || (item.src_x, item.src_y) != (0.0, 0.0)
+                || item.clip.is_some()
+                || item.destination_quad.is_some()
+                || item.rotation_degrees != 0.0
+                || item.opacity != 1.0
+            {
+                return None;
+            }
+            let mut mode = state.mode;
+            let mask_key = if let Some((bitmap, generation)) = state.mask {
+                if self.graph_resources.get(&bitmap).is_some_and(|r| r.generation == generation) {
+                    let (key, region) = self.resource_image_region(bitmap)?;
+                    if (region.x, region.y, region.width, region.height) != (0.0, 0.0, width as f32, height as f32)
+                        || self.graph_image_dimensions(key) != Some((width, height))
+                    {
+                        return None;
+                    }
+                    Some(key.to_owned())
+                } else {
+                    // A released mask turns this filter into a pass-through.
+                    mode = -1;
+                    None
+                }
+            } else {
+                None
+            };
+            let level = self.graph_object_properties.get(&object)
+                .map_or(0, |p| p.transparency_parameter());
+            filters.push((item.key.clone(), ethornell_render::ScreenFilter {
+                mode, color: state.color, level, shift: state.shift, mask: None,
+            }, mask_key));
+        }
+        Some(filters)
+    }
+
     /// Rebuild each filter from precisely the prefix preceding it. Later
     /// filters see earlier filters' results, never their own previous raster.
     pub(super) fn refresh_native_filters(&mut self) {
@@ -473,8 +543,8 @@ impl RuntimeTraceApi {
                 })
                 .unwrap_or(0);
             for item in &base_items[start_idx..] {
-                if let Some(image) = self.graph_images.get(&item.key) {
-                    snapshot::composite_runtime_item(&mut base_frame, image, item);
+                if let Some(image) = self.graph_image_for_cpu(&item.key) {
+                    snapshot::composite_runtime_item(&mut base_frame, &image, item);
                 }
             }
             self.native_filter_base = Some(FilterBaseFrame {
@@ -580,8 +650,8 @@ impl RuntimeTraceApi {
             } else {
                 if index != last {
                     if let Some(frame) = owned_frame.as_mut() {
-                        if let Some(image) = self.graph_images.get(&item.key) {
-                            snapshot::composite_runtime_item(frame, image, &item);
+                        if let Some(image) = self.graph_image_for_cpu(&item.key) {
+                            snapshot::composite_runtime_item(frame, &image, &item);
                         }
                     }
                 }

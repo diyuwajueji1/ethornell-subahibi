@@ -146,6 +146,12 @@ struct MoviePacket {
     range: std::ops::Range<usize>,
 }
 
+pub(crate) fn rgba_movie_frame(frame: &Frame) -> DecodedImage {
+    let mut rgba = vec![0; frame.width * frame.height * 4];
+    frame_to_rgba_bt601_limited(frame, &mut rgba);
+    DecodedImage { width: frame.width as u32, height: frame.height as u32, rgba }
+}
+
 impl MovieDecoder {
     fn new(source: MovieBytes, _resource: &str) -> Option<Self> {
         if Mp4MovieDecoder::supports_resource(_resource) || source.probe_mp4() {
@@ -260,6 +266,11 @@ impl MovieDecoder {
             self.frame_index = container.frame_index();
             return image;
         }
+        let frame = self.yuv_frame_at(position_ms)?;
+        Some(rgba_movie_frame(&frame))
+    }
+
+    fn yuv_frame_at(&mut self, position_ms: i32) -> Option<Arc<Frame>> {
         let target = (position_ms.max(0) / self.frame_interval_ms.max(1)) as usize;
         if self.frame_index.is_some_and(|index| target < index) {
             self.reset();
@@ -277,13 +288,7 @@ impl MovieDecoder {
             return None;
         }
         self.delivered_index = self.frame_index;
-        let mut rgba = vec![0; frame.width * frame.height * 4];
-        frame_to_rgba_bt601_limited(frame, &mut rgba);
-        Some(DecodedImage {
-            width: frame.width as u32,
-            height: frame.height as u32,
-            rgba,
-        })
+        Some(Arc::clone(frame))
     }
 
     fn prepare_initial_frame(&mut self) -> Option<DecodedImage> {
@@ -649,8 +654,21 @@ impl GraphEffectRegistry {
             .is_some_and(|process| process.movie.is_some())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_playing_movie(&self) -> bool {
+        self.processes.keys().any(|&handle| self.movie_playing(handle))
+    }
+
+    #[cfg(test)]
     pub(crate) fn tick_movies(&mut self, elapsed_ms: i32) -> Vec<MovieFrameUpdate> {
+        self.tick_movie_frames(elapsed_ms, None).0
+    }
+
+    pub(crate) fn tick_movie_frames(
+        &mut self, elapsed_ms: i32, gpu_movie: Option<i32>,
+    ) -> (Vec<MovieFrameUpdate>, Option<Arc<Frame>>) {
         let mut updates = Vec::new();
+        let mut yuv = None;
         for (&bitmap, process) in &mut self.processes {
             if !process.active || process.paused {
                 continue;
@@ -662,7 +680,17 @@ impl GraphEffectRegistry {
                 .position_ms
                 .saturating_add(elapsed_ms.max(0))
                 .min(process.duration_ms.max(0));
-            if let Some(image) = movie.frame_at(process.position_ms) {
+            if gpu_movie == Some(bitmap) && movie.container.is_none() {
+                if let Some(frame) = movie.yuv_frame_at(process.position_ms) {
+                    if frame.format == na_mpeg2_decoder::PixelFormat::Yuv420p
+                        && frame.width % 2 == 0 && frame.height % 2 == 0
+                    {
+                        yuv = Some(frame);
+                    } else {
+                        updates.push(MovieFrameUpdate { bitmap, image: rgba_movie_frame(&frame) });
+                    }
+                }
+            } else if let Some(image) = movie.frame_at(process.position_ms) {
                 updates.push(MovieFrameUpdate { bitmap, image });
             }
             if process.duration_ms > 0 && process.position_ms >= process.duration_ms {
@@ -681,7 +709,7 @@ impl GraphEffectRegistry {
                 }
             }
         }
-        updates
+        (updates, yuv)
     }
 
     pub(crate) fn movie_diagnostics(&self) -> Vec<(i32, bool, i32, Option<usize>)> {

@@ -14,6 +14,16 @@ fn target(ins: &BpInstruction, index: usize) -> VmResult<u32> {
     }
 }
 
+fn subahibi_settings_gain(master: i32, category: i32) -> i32 {
+    const SLIDER_MAX: i32 = 115;
+    const SCALE: i32 = SLIDER_MAX * SLIDER_MAX;
+    let product = master.clamp(0, SLIDER_MAX) * category.clamp(0, SLIDER_MAX);
+    if product == 0 {
+        return 0;
+    }
+    ((product * 128 + SCALE / 2) / SCALE).max(1)
+}
+
 impl Vm {
     fn fused_frame_value(&mut self, displacement: i32) -> VmResult<i32> {
         let value = self.read_value(self.modern_frame_offset(displacement as u32)?, 2)?;
@@ -155,6 +165,21 @@ impl Vm {
                     ),
                     _ => unreachable!(),
                 };
+                // Subahibi 15th's settings use 0..=115 sliders. The original
+                // master attenuation can mute a nonzero category setting.
+                let value = if self.subahibi_volume_curve
+                    && op == 0xf5
+                    && matches!(ins.offset, 0x1c4 | 0x1f9 | 0x257)
+                    && self.program_name(self.current_program).split('#').next()
+                        == Some("sysprg.arc:environ._bp")
+                {
+                    subahibi_settings_gain(
+                        self.fused_frame_value(52)?,
+                        self.fused_frame_value(arg(1)?)?,
+                    )
+                } else {
+                    value
+                };
                 self.write_int(destination, width(packed >> 14), value as u32)?;
             }
             0xfa | 0xfb => {
@@ -208,6 +233,16 @@ impl Vm {
 mod tests {
     use super::*;
     use ethornell_script::parse_bp_program;
+
+    #[test]
+    fn subahibi_low_volume_is_audible_and_zero_mutes() {
+        assert_eq!(subahibi_settings_gain(0, 115), 0);
+        assert_eq!(subahibi_settings_gain(115, 0), 0);
+        assert_eq!(subahibi_settings_gain(12, 12), 1);
+        assert_eq!(subahibi_settings_gain(12, 115), 13);
+        assert_eq!(subahibi_settings_gain(115, 12), 13);
+        assert_eq!(subahibi_settings_gain(115, 115), 128);
+    }
 
     #[test]
     fn fused_bp_indexed_loads_preserve_module_names_and_program_handles() {

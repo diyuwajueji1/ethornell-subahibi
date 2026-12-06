@@ -73,10 +73,10 @@ impl RuntimeTraceApi {
                 continue;
             }
             self.ensure_graph_image_materialized(&item.key);
-            let Some(source) = self.graph_images.get(&item.key) else {
+            let Some(source) = self.graph_image_for_cpu(&item.key) else {
                 continue;
             };
-            let Some((mut image, x, y)) = rasterize_source(source, &item) else {
+            let Some((mut image, x, y)) = rasterize_source(&source, &item) else {
                 continue;
             };
             for &(packed, color) in &filters {

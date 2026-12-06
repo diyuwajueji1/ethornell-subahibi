@@ -34,10 +34,11 @@ impl FrameSchedule {
                 let key = format!("runtime:movie:{handle}");
                 MovieStamp {
                     handle,
-                    revision: api
-                        .graph_images
-                        .contains_key(&key)
-                        .then(|| api.graph_image_revision(&key)),
+                    revision: api.gpu_movie_frame.as_ref()
+                        .filter(|(id, _, _)| *id == handle)
+                        .map(|(_, revision, _)| *revision)
+                        .or_else(|| api.graph_images.contains_key(&key)
+                            .then(|| api.graph_image_revision(&key))),
                     size: if api.version_graph.mf_handle==Some(handle) {(0,0)} else {api.global_movie_size},
                     canvas: (api.screen_width, api.screen_height),
                 }

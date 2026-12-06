@@ -14,12 +14,106 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::probe::Hint;
 use symphonia::core::sample::Sample;
 
-/// One Ogg stream, clamped to `frames` (the BURIKO box's sample count, as
-/// the static path does).
+enum Source {
+    Portable {
+        format: Box<dyn FormatReader>,
+        decoder: Box<dyn CodecDecoder>,
+        track_id: u32,
+    },
+    #[cfg(target_os = "macos")]
+    System(crate::macos_decoder::VorbisDecoder),
+}
+
+impl Source {
+    fn open(payload: Vec<u8>) -> Result<(Self, u32, Option<usize>), FromFileError> {
+        #[cfg(target_os = "macos")]
+        let payload = if crate::macos_decoder::is_vorbis(&payload) {
+            match crate::macos_decoder::VorbisDecoder::open(payload) {
+                Ok(decoder) => {
+                    let sample_rate = decoder.sample_rate;
+                    let frames = decoder.frame_count;
+                    return Ok((Self::System(decoder), sample_rate, Some(frames)));
+                }
+                Err((payload, error)) => {
+                    tracing::debug!(%error, "system Vorbis decoder unavailable; using portable audio");
+                    payload
+                }
+            }
+        } else {
+            payload
+        };
+        Self::open_portable(payload)
+    }
+
+    fn open_portable(payload: Vec<u8>) -> Result<(Self, u32, Option<usize>), FromFileError> {
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(payload)), Default::default());
+        let format = symphonia::default::get_probe()
+            .format(&Hint::default(), mss, &Default::default(), &Default::default())?
+            .format;
+        let track = format.default_track().ok_or(FromFileError::NoDefaultTrack)?;
+        let rate = track.codec_params.sample_rate.ok_or(FromFileError::UnknownSampleRate)?;
+        let frames = track.codec_params.n_frames.map(|n| n as usize);
+        let decoder = symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
+        let track_id = track.id;
+        Ok((Self::Portable { format, decoder, track_id }, rate, frames))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn switch_to_portable(&mut self) -> Result<bool, FromFileError> {
+        let Self::System(decoder) = self else {
+            return Ok(false);
+        };
+        let (replacement, _, _) = Self::open_portable(decoder.payload_copy())?;
+        *self = replacement;
+        tracing::debug!("using portable Vorbis after a system streaming failure");
+        Ok(true)
+    }
+
+    fn decode(&mut self, _limit: usize) -> Result<Option<(usize, Vec<Frame>)>, FromFileError> {
+        match self {
+            Self::Portable { format, decoder, .. } => {
+                let packet = match format.next_packet() {
+                    Ok(packet) => packet,
+                    Err(symphonia::core::errors::Error::IoError(error))
+                        if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                let frames = frames_of(&decoder.decode(&packet)?)?;
+                Ok(Some((packet.ts() as usize, frames)))
+            }
+            #[cfg(target_os = "macos")]
+            Self::System(decoder) => {
+                let position = decoder.position;
+                let frames = decoder.decode(_limit)?;
+                Ok((!frames.is_empty()).then_some((position, frames)))
+            }
+        }
+    }
+
+    fn seek(&mut self, target: usize) -> Result<usize, FromFileError> {
+        const PREROLL: usize = 8192;
+        let start = target.saturating_sub(PREROLL);
+        match self {
+            Self::Portable { format, decoder, track_id } => {
+                let seeked = format.seek(
+                    SeekMode::Accurate,
+                    SeekTo::TimeStamp { ts: start as u64, track_id: *track_id },
+                )?;
+                decoder.reset();
+                Ok(seeked.actual_ts as usize)
+            }
+            #[cfg(target_os = "macos")]
+            Self::System(decoder) => {
+                decoder.seek(start)?;
+                Ok(start)
+            }
+        }
+    }
+}
+
+/// One sound, clamped to its container's declared length.
 struct Part {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn CodecDecoder>,
-    track_id: u32,
+    source: Source,
     sample_rate: u32,
     output_rate: u32,
     frames: usize,
@@ -41,35 +135,16 @@ impl Part {
         declared: Option<usize>,
         output_rate: Option<u32>,
     ) -> Result<Self, FromFileError> {
-        let mss = MediaSourceStream::new(Box::new(Cursor::new(payload)), Default::default());
-        let format = symphonia::default::get_probe()
-            .format(
-                &Hint::default(),
-                mss,
-                &Default::default(),
-                &Default::default(),
-            )?
-            .format;
-        let track = format
-            .default_track()
-            .ok_or(FromFileError::NoDefaultTrack)?;
-        let sample_rate = track
-            .codec_params
-            .sample_rate
-            .ok_or(FromFileError::UnknownSampleRate)?;
+        let (source, sample_rate, stream_frames) = Source::open(payload)?;
         if sample_rate == 0 {
             return Err(FromFileError::UnknownSampleRate);
         }
-        let stream_frames = track.codec_params.n_frames.map(|n| n as usize);
         let frames = match (declared, stream_frames) {
             (Some(declared), Some(stream)) => declared.min(stream),
             (Some(declared), None) => declared,
             (None, Some(stream)) => stream,
             (None, None) => return Err(FromFileError::UnknownSampleRate),
         };
-        let decoder =
-            symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
-        let track_id = track.id;
         let output_rate = output_rate.unwrap_or(sample_rate);
         if output_rate == 0 {
             return Err(FromFileError::UnknownSampleRate);
@@ -78,9 +153,7 @@ impl Part {
         let resampler =
             (sample_rate != output_rate).then(|| LinearResampler::new(sample_rate, output_rate));
         Ok(Self {
-            format,
-            decoder,
-            track_id,
+            source,
             sample_rate,
             output_rate,
             frames,
@@ -101,19 +174,19 @@ impl Part {
             return Ok(std::mem::take(&mut self.pending));
         }
         while self.position < self.frames {
-            let packet = match self.format.next_packet() {
-                Ok(packet) => packet,
-                Err(symphonia::core::errors::Error::IoError(error))
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    self.position = self.frames;
-                    break;
-                }
-                Err(error) => return Err(error.into()),
+            let decoded = self.source.decode(self.frames - self.position);
+            #[cfg(target_os = "macos")]
+            if !matches!(&decoded, Ok(Some(_))) && self.source.switch_to_portable()? {
+                let target = self.seeking.unwrap_or(self.position);
+                self.position = self.source.seek(target)?;
+                self.seeking = Some(target);
+                continue;
+            }
+            let Some((start, mut input)) = decoded? else {
+                self.position = self.frames;
+                break;
             };
-            let mut input = frames_of(&self.decoder.decode(&packet)?)?;
             if let Some(target) = self.seeking {
-                let start = packet.ts() as usize;
                 input.drain(..target.saturating_sub(start).min(input.len()));
                 if input.is_empty() {
                     continue;
@@ -149,7 +222,6 @@ impl Part {
     }
 
     fn seek(&mut self, index: usize) -> Result<usize, FromFileError> {
-        const PREROLL: usize = 8192;
         let index = index.min(self.output_frames);
         if index == self.output_frames {
             self.position = self.frames;
@@ -165,15 +237,14 @@ impl Part {
         let source_position = index as u128 * self.sample_rate as u128;
         let target = (source_position / self.output_rate as u128).min(self.frames as u128) as usize;
         let phase = (source_position % self.output_rate as u128) as f64 / self.output_rate as f64;
-        let seeked = self.format.seek(
-            SeekMode::Accurate,
-            SeekTo::TimeStamp {
-                ts: target.saturating_sub(PREROLL) as u64,
-                track_id: self.track_id,
-            },
-        )?;
-        self.decoder.reset();
-        self.position = seeked.actual_ts as usize;
+        let seeked = self.source.seek(target);
+        #[cfg(target_os = "macos")]
+        let seeked = if seeked.is_err() && self.source.switch_to_portable()? {
+            self.source.seek(target)
+        } else {
+            seeked
+        };
+        self.position = seeked?;
         self.output_position = index;
         self.seeking = Some(target);
         self.pending.clear();
@@ -371,6 +442,19 @@ mod tests {
             bytes.extend_from_slice(&sample);
         }
         bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_vorbis_stream_preserves_the_declared_tail_and_can_rewind() {
+        let tone = include_bytes!("../testdata/sine-440hz-10007-frames.ogg");
+        let mut decoder = StreamedDecoder::new(None, (tone.to_vec(), Some(10_007)), 1.0)
+            .unwrap();
+        let frames = decode_all(&mut decoder);
+        assert_eq!(frames.len(), 10_007);
+        assert!(frames[9_879..].iter().any(|frame| frame.left.abs() > 0.1));
+        assert_eq!(decoder.seek(0).unwrap(), 0);
+        assert!(decoder.decode().unwrap().iter().any(|frame| frame.left.abs() > 0.1));
     }
 
     #[test]

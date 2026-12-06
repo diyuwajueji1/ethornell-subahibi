@@ -87,6 +87,8 @@ impl Vm {
         // an idle thread must not keep another 1 MiB snapshot of it.
         let mut vm = Vm::with_buffers(Vec::new(), Vec::new());
         vm.native_abi_profile = self.native_abi_profile;
+        vm.subahibi_volume_curve = self.subahibi_volume_curve;
+        vm.subahibi_config_fix = self.subahibi_config_fix;
         vm.modern_pointer_tags = self.modern_pointer_tags;
         vm.graph_text_encoding = self.graph_text_encoding;
         vm.game_encodings = self.game_encodings;

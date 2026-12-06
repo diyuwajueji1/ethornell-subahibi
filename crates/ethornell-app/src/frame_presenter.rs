@@ -38,6 +38,24 @@ pub(crate) fn prepare_frame(
     let commands = if plan.movie_active {
         let mut commands = clear_frame();
         if let Some(item) = api.directshow_movie_draw_item() {
+            #[cfg(target_os = "macos")]
+            if let Some((handle, _, frame)) = api.gpu_movie_frame.as_ref()
+                && Some(*handle) == api.active_global_movie_handle()
+            {
+                if let Some((_, old)) = presenter.movie_texture.take() {
+                    renderer.remove_texture(old.handle.id);
+                }
+                let texture = renderer.upload_movie_yuv420(
+                    frame.width as u32, frame.height as u32,
+                    [&frame.data_y, &frame.data_u, &frame.data_v],
+                    [frame.linesize_y, frame.linesize_u, frame.linesize_v],
+                )?;
+                commands.push(texture_command(&item, &texture, graph_render_z(item.z)));
+                presenter.schedule.commit(plan);
+                return Ok(Some(commands));
+            }
+            #[cfg(target_os = "macos")]
+            renderer.release_movie_yuv();
             let image = api.graph_images.get(&item.key).expect("movie draw image");
             check_frame_budget(2, image_bytes(image)?, 0)?;
             let revision = api.graph_image_revision(&item.key);
@@ -66,6 +84,8 @@ pub(crate) fn prepare_frame(
         }
         commands
     } else {
+        #[cfg(target_os = "macos")]
+        renderer.release_movie_yuv();
         if let Some((_, old)) = presenter.movie_texture.take() {
             renderer.remove_texture(old.handle.id);
         }
@@ -129,20 +149,45 @@ fn prepare_scene_frame(
     api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
     items.extend(api.native_control_draw_items());
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    let filters = api.metal_filter_specs(&items).unwrap_or_default();
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    let gpu_filter_keys = filters.iter().map(|(key, _, _)| key.as_str()).collect::<BTreeSet<_>>();
     for item in &items {
         if !api.graph_images.contains_key(&item.key) {
             api.ensure_graph_image_materialized(&item.key);
         }
     }
-    let used = items
-        .iter()
-        .map(|i| i.key.as_str())
-        .collect::<BTreeSet<_>>();
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    for (_, _, mask) in &filters {
+        if let Some(key) = mask {
+            api.ensure_graph_image_materialized(key);
+        }
+    }
+    let mut used = items.iter().map(|item| item.key.as_str()).collect::<BTreeSet<_>>();
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    used.extend(filters.iter().filter_map(|(_, _, mask)| mask.as_deref()));
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    let crossfades = used.iter().filter_map(|key| api.metal_crossfades.get(*key).map(|state| (*key, state)))
+        .collect::<BTreeMap<_, _>>();
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    for fade in crossfades.values() {
+        used.extend([fade.primary.as_str(), fade.secondary.as_str()]);
+    }
     let mut texture_bytes = 0usize;
     for key in &used {
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if gpu_filter_keys.contains(key) {
+            continue;
+        }
         if let Some(image) = api.graph_images.get(*key) {
             texture_bytes = texture_bytes.saturating_add(image_bytes(image)?);
         }
+    }
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    for fade in crossfades.values() {
+        let (width, height) = fade.dimensions;
+        texture_bytes = texture_bytes.saturating_add(width as usize * height as usize * 4);
     }
     let mut text_bytes = 0usize;
     let mut command_count = items.len().saturating_add(1);
@@ -193,6 +238,22 @@ fn prepare_scene_frame(
         }
     }
     for key in &used {
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if gpu_filter_keys.contains(key) {
+            // This is a draw-order marker, not a CPU-rendered filter bitmap.
+            if let Some(cached) = textures.get_mut(*key) {
+                cached.last_used_frame = frame_counter;
+            } else {
+                let marker = DecodedImage { width: 1, height: 1, rgba: vec![255; 4] };
+                textures.insert((*key).to_owned(), CachedGraphTexture {
+                    handle: renderer.insert_opaque_rgba(&marker)?,
+                    revision: 0,
+                    last_used_frame: frame_counter,
+                    bytes: marker.rgba.len(),
+                });
+            }
+            continue;
+        }
         let Some(image) = api.graph_images.get(*key) else {
             continue;
         };
@@ -221,6 +282,25 @@ fn prepare_scene_frame(
             }
         }
     }
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    for (key, fade) in crossfades {
+        let revision = api.graph_image_revision(key);
+        if let Some(cached) = textures.get_mut(key)
+            && cached.revision == revision
+        {
+            cached.last_used_frame = frame_counter;
+            continue;
+        }
+        let primary = &textures[&fade.primary].handle;
+        let secondary = &textures[&fade.secondary].handle;
+        let previous = textures.get(key).map(|cache| &cache.handle);
+        let handle = renderer.compose_crossfade(previous, primary, secondary, fade.format, fade.level)?;
+        let (width, height) = fade.dimensions;
+        textures.insert(key.to_owned(), CachedGraphTexture {
+            handle, revision, last_used_frame: frame_counter,
+            bytes: width as usize * height as usize * 4,
+        });
+    }
     let mut cached_bytes: usize = textures.values().map(|c| c.bytes).sum();
     if cached_bytes > MAX_FRAME_TEXTURE_BYTES {
         let mut unused_lru = textures
@@ -239,7 +319,33 @@ fn prepare_scene_frame(
             }
         }
     }
-    compose_commands(api, items, textures)
+    let commands = compose_commands(api, items, textures)?;
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    let commands = {
+        let mut renderer_filters = BTreeMap::new();
+        for (key, mut filter, mask) in filters {
+            if let Some(mask) = mask {
+                filter.mask = textures.get(&mask).map(|c| c.handle.id);
+                if filter.mask.is_none() {
+                    filter.mode = -1;
+                }
+            }
+            renderer_filters.insert(textures[&key].handle.id, filter);
+        }
+        // A native filter's input is the bitmap display prefix. Formatted text
+        // has a separate host draw; a full-screen filter replaced text below it.
+        let filter_depth = commands.iter().filter_map(|command| match command {
+            RenderCommand::DrawTexture { texture, z, .. } if renderer_filters.contains_key(texture) => Some(*z),
+            _ => None,
+        }).max();
+        let mut commands = commands;
+        if let Some(depth) = filter_depth {
+            commands.retain(|command| !matches!(command, RenderCommand::DrawText { z, .. } if *z < depth));
+        }
+        renderer.set_screen_filters(renderer_filters);
+        commands
+    };
+    Ok(commands)
 }
 
 fn compose_commands(

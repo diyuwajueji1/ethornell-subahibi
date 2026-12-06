@@ -4666,6 +4666,8 @@ impl RuntimeTraceApi {
                 }
                 let key = (Some(namespace.to_ascii_lowercase()), name.to_ascii_lowercase());
                 // sub_401CE0: the BG registry first, then the DCCache.
+                #[cfg(target_os = "macos")]
+                self.finish_mac_bitmap_preload(&key);
                 let bytes = if consume {
                     self.graph_blob_cache.remove(&key)
                 } else {

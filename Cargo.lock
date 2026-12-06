@@ -1622,6 +1622,9 @@ dependencies = [
  "kira 0.8.7",
  "libc",
  "na_mpeg2_decoder",
+ "objc2 0.6.4",
+ "objc2-app-kit",
+ "objc2-foundation",
  "pelite",
  "pollster",
  "rff-core",
@@ -1654,6 +1657,7 @@ dependencies = [
 name = "ethornell-audio"
 version = "0.1.0"
 dependencies = [
+ "coreaudio-sys",
  "cpal",
  "ethornell-core",
  "kira 0.8.7",
@@ -1715,6 +1719,8 @@ dependencies = [
  "core-foundation 0.10.1",
  "ethornell-core",
  "ethornell-image",
+ "objc2-core-graphics",
+ "objc2-quartz-core",
  "raw-window-handle 0.6.2",
  "tracing",
  "ttf-parser",
@@ -1743,6 +1749,7 @@ dependencies = [
  "ethornell-core",
  "ethornell-image",
  "ethornell-script",
+ "libc",
  "thiserror 1.0.69",
  "tracing",
 ]

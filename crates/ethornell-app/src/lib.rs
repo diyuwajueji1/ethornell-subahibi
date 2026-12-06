@@ -75,6 +75,10 @@ mod native_graph_sys92;
 mod native_input_chain;
 mod native_landscape;
 mod native_map_filter;
+#[cfg(target_os = "macos")]
+mod mac_bitmap_prefetch;
+#[cfg(all(target_os = "macos", not(feature = "console")))]
+mod mac_scene_crossfade;
 mod native_particle;
 mod native_projected_source;
 mod native_selection;
@@ -430,6 +434,9 @@ pub fn show_error(title: &str, text: &str) {
     host_dialog::show_text(title, text);
 }
 
+#[cfg(target_os = "macos")]
+mod mac_storage;
+
 pub fn run(config: AppConfig) -> Result<()> {
     let headless = config.headless || std::env::var_os("ETHORNELL_GUI_HEADLESS").is_some();
     // A full recursive magic probe opens every loose file in the game tree and
@@ -480,38 +487,49 @@ pub fn run(config: AppConfig) -> Result<()> {
     let bytes = startup_bytes.map_err(|error| EthornellError::Other(format!(
         "native bootstrap {startup_script} could not be loaded: {error}"
     )))?;
-    let runtime = Some(RuntimeEngine::new(
-        startup_script,
-        &bytes,
-        manager.clone(),
-        native_root,
-        config.trace,
-        config.fail_on_stub,
-        !headless,
-        encoding,
-    )?);
-    let image: Option<DecodedImage> = None;
-    if config.trace
-        && let Some(image) = image.as_ref()
-    {
-        tracing::info!(
-            width = image.width,
-            height = image.height,
-            "runtime reached resource image decode stage"
-        );
-    }
-    let text = config
-        .force_text_test
-        .then(|| "こんにちは\nHello Ethornell".to_string());
-    if headless {
-        run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
-    } else {
-        let mut runtime = runtime;
-        if let Some(runtime) = runtime.as_mut() {
-            runtime.use_host_clock();
+    let run_window_session = || {
+        let runtime = Some(RuntimeEngine::new(
+            startup_script,
+            &bytes,
+            manager.clone(),
+            native_root.clone(),
+            config.trace,
+            config.fail_on_stub,
+            !headless,
+            encoding,
+        )?);
+        let image: Option<DecodedImage> = None;
+        if config.trace
+            && let Some(image) = image.as_ref()
+        {
+            tracing::info!(
+                width = image.width,
+                height = image.height,
+                "runtime reached resource image decode stage"
+            );
         }
-        run_window("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        let text = config
+            .force_text_test
+            .then(|| "こんにちは\nHello Ethornell".to_string());
+        if headless {
+            run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        } else {
+            let mut runtime = runtime;
+            if let Some(runtime) = runtime.as_mut() {
+                runtime.use_host_clock();
+            }
+            run_window("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if !headless {
+        let storage = mac_storage::Storage::for_game(&manager, &native_root)?;
+        if !storage.portable()? {
+            let (policy, _writer) = storage.open()?;
+            return file_policy::scope(&policy, run_window_session);
+        }
     }
+    run_window_session()
 }
 
 pub fn view_image_file(path: &Path) -> Result<()> {
@@ -1159,6 +1177,12 @@ struct RuntimeTraceApi {
     native_effector_rasters: BTreeMap<i32, native_effector::EffectorRaster>,
     native_maps: BTreeMap<i32, native_map_filter::NativeMap>,
     native_filters: BTreeMap<i32, native_map_filter::NativeFilter>,
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    metal_scene_filters: bool,
+    gpu_movie_enabled: bool,
+    gpu_movie_frame: Option<(i32, u64, std::sync::Arc<na_mpeg2_decoder::Frame>)>,
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    metal_crossfades: BTreeMap<String, mac_scene_crossfade::MacSceneCrossfade>,
     native_filter_cache: Option<native_map_filter::FilterCacheSignature>,
     native_filter_base: Option<native_map_filter::FilterBaseFrame>,
     backf_primary_cache: BTreeMap<i32, native_graph::BackfPrimaryCache>,
@@ -1201,6 +1225,7 @@ struct RuntimeTraceApi {
     surface_text_buffers: BTreeMap<i32, String>,
     /// Message text each window holds since its last clear (`text::MessagePage`).
     message_pages: BTreeMap<i32, text::MessagePage>,
+    dialogue_font_scale: f32,
     /// Display objects created or released so far: icon processors,
     /// windows, sprites and groups (see `RuntimeEngine::run_frame`).
     display_changes: u64,
@@ -1266,6 +1291,10 @@ struct RuntimeTraceApi {
     /// name) -> image buffer in the target layout (16-byte header + pixels).
     /// Graph90:C6 and Graph92:14 fill it; Graph90:10 / 90:C7 consume it.
     graph_blob_cache: BTreeMap<(Option<String>, String), Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    mac_async_bitmap_preload: bool,
+    #[cfg(target_os = "macos")]
+    mac_bitmap_prefetch: mac_bitmap_prefetch::MacBitmapPrefetch,
     /// Target System91:0B gate: bind the screen bitmap context around each BP tick.
     graph91_script_bitmap_context_binding_enabled: bool,
     /// Target System91:0C glyph coverage conversion mode (0=linear, 1=sine).
@@ -1332,6 +1361,7 @@ struct RuntimeTraceApi {
     pub(crate) host_realtime_clock: bool,
     /// The sub_499290 value at engine time 0.
     pub(crate) clock_base_ms: u32,
+    subahibi_volume_curve: bool,
     bgm_slots: BTreeMap<i32, SoundSlot>,
     /// Target BGM gain bank set by A0:08 (dword_55FF18 / sub_4A3270).
     bgm_primary_volumes: [u8; 16],
@@ -1670,6 +1700,12 @@ impl RuntimeTraceApi {
             native_effector_rasters: BTreeMap::new(),
             native_maps: BTreeMap::new(),
             native_filters: BTreeMap::new(),
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            metal_scene_filters: false,
+            gpu_movie_enabled: false,
+            gpu_movie_frame: None,
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            metal_crossfades: BTreeMap::new(),
             native_filter_cache: None,
             native_filter_base: None,
             backf_primary_cache: BTreeMap::new(),
@@ -1707,6 +1743,7 @@ impl RuntimeTraceApi {
             surface_text_states: BTreeMap::new(),
             surface_text_buffers: BTreeMap::new(),
             message_pages: BTreeMap::new(),
+            dialogue_font_scale: 1.0,
             display_changes: 0,
             graph_knob_states: BTreeMap::new(),
             graph_knob_watches: VecDeque::new(),
@@ -1740,6 +1777,10 @@ impl RuntimeTraceApi {
             global_movie_size: (0, 0),
             global_movie_volume: 128,
             graph_blob_cache: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            mac_async_bitmap_preload: false,
+            #[cfg(target_os = "macos")]
+            mac_bitmap_prefetch: Default::default(),
             graph91_script_bitmap_context_binding_enabled: false,
             graph91_glyph_coverage_mode: 0,
             graph91_font_pitch_detection_enabled: false,
@@ -1779,6 +1820,7 @@ impl RuntimeTraceApi {
             pause_on_deactivate: false,
             host_realtime_clock: false,
             clock_base_ms: 0,
+            subahibi_volume_curve: false,
             bgm_slots: BTreeMap::new(),
             bgm_primary_volumes: [128; 16],
             bgm_secondary_volumes: [128; 16],
@@ -2017,6 +2059,10 @@ impl RuntimeTraceApi {
             .collect();
         referenced.extend(self.graph_layers.values().map(|layer| layer.key.clone()));
         referenced.extend(self.graph_node_sources.values().map(|(key, _)| key.clone()));
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        for state in self.metal_crossfades.values() {
+            referenced.extend([state.primary.clone(), state.secondary.clone()]);
+        }
         referenced.extend(
             self.graph_output_draw_items()
                 .into_iter()
@@ -2125,6 +2171,10 @@ impl RuntimeTraceApi {
         {
             return true;
         }
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if self.metal_crossfades.values().any(|state| state.primary == key || state.secondary == key) {
+            return true;
+        }
         self.graph_resources.values().any(|r| r.key == key)
             || self.graph_layers.values().any(|l| l.key == key)
             || self.graph_node_sources.values().any(|(k, _)| k == key)
@@ -2134,11 +2184,28 @@ impl RuntimeTraceApi {
         if !self.is_graph_image_referenced(key) {
             self.release_graph_image_pixels(key);
             self.lazy_graph_images.remove(key);
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            self.metal_crossfades.remove(key);
             self.graph_image_revisions.remove(key);
         }
     }
 
+    pub(crate) fn graph_image_for_cpu(&self, key: &str) -> Option<std::borrow::Cow<'_, DecodedImage>> {
+        if let Some(image) = self.graph_images.get(key) {
+            return Some(std::borrow::Cow::Borrowed(image));
+        }
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if let Some(image) = self.mac_scene_crossfade_for_cpu(key) {
+            return Some(std::borrow::Cow::Owned(image));
+        }
+        None
+    }
+
     pub(crate) fn graph_image_dimensions(&self, key: &str) -> Option<(u32, u32)> {
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if let Some(transition) = self.metal_crossfades.get(key) {
+            return Some(transition.dimensions);
+        }
         self.graph_images
             .get(key)
             .map(|img| (img.width, img.height))
@@ -2410,6 +2477,15 @@ impl RuntimeTraceApi {
             .ok()
     }
 
+    fn movie_image_for_snapshot(&self, key: &str) -> Option<std::borrow::Cow<'_, DecodedImage>> {
+        if let Some((handle, _, frame)) = self.gpu_movie_frame.as_ref()
+            && self.active_global_movie_handle() == Some(*handle)
+        {
+            return Some(std::borrow::Cow::Owned(graph_effect::rgba_movie_frame(frame)));
+        }
+        self.graph_images.get(key).map(std::borrow::Cow::Borrowed)
+    }
+
     fn open_movie_process(
         &mut self,
         archive: &str,
@@ -2417,6 +2493,9 @@ impl RuntimeTraceApi {
         volume: i32,
         handle: i32,
     ) -> Option<(i32, i32)> {
+        if self.gpu_movie_frame.as_ref().is_some_and(|(id, _, _)| *id == handle) {
+            self.gpu_movie_frame = None;
+        }
         #[cfg(feature = "console")]
         let bytes = {
             self.sweep_unreferenced_archive_images();
@@ -2464,7 +2543,9 @@ impl RuntimeTraceApi {
             return None;
         }
         let key = format!("runtime:movie:{handle}");
-        let image = self.graph_images.get(&key)?;
+        let source_size = self.gpu_movie_frame.as_ref().filter(|(id, _, _)| *id == handle)
+            .map(|(_, _, frame)| (frame.width as u32, frame.height as u32))
+            .or_else(|| self.graph_images.get(&key).map(|image| (image.width, image.height)))?;
         let (width, height) = match if self.version_graph.mf_handle==Some(handle) { (0,0) } else { self.global_movie_size } {
             (width, height) if width > 0 && height > 0 => (width as f32, height as f32),
             _ => (self.screen_width as f32, self.screen_height as f32),
@@ -2478,8 +2559,8 @@ impl RuntimeTraceApi {
             height,
             src_x: 0.0,
             src_y: 0.0,
-            src_width: image.width as f32,
-            src_height: image.height as f32,
+            src_width: source_size.0 as f32,
+            src_height: source_size.1 as f32,
             opacity: 1.0,
             ignore_source_alpha: true,
             rotation_degrees: 0.0,
@@ -2641,8 +2722,8 @@ impl RuntimeTraceApi {
     fn graph_bitmap_image(&self, bitmap: i32) -> Option<DecodedImage> {
         self.resource_image_region(bitmap)
             .and_then(|(key, region)| {
-                if let Some(image) = self.graph_images.get(key) {
-                    Some(crop_decoded_image(image, region))
+                if let Some(image) = self.graph_image_for_cpu(key) {
+                    Some(crop_decoded_image(&image, region))
                 } else if let Some(recipe) = self.lazy_graph_images.get(key) {
                     let image = self.eval_lazy_recipe(recipe)?;
                     Some(crop_decoded_image(&image, region))
@@ -3082,6 +3163,18 @@ impl RuntimeTraceApi {
             .unwrap_or(-1);
         self.file_size_cache.insert(key, size);
         size
+    }
+
+    fn cache_bitmap_preload(&mut self, archive: &str, spec: &str) {
+        let key = format!("{archive}:{spec}");
+        let archive_key = (!archive.starts_with('0')).then(|| archive.to_ascii_lowercase());
+        let preload_key = (archive_key, spec.to_ascii_lowercase());
+        if let Some(image) = self.graph_images.get(&key) {
+            self.graph_blob_cache.entry(preload_key).or_insert_with(|| {
+                let format = self.graph_image_formats.get(&key).copied().unwrap_or(2);
+                preload_image_buffer(image, format)
+            });
+        }
     }
 
     /// DCProcImageSynth (sub_451070 / sub_450BC0): a resource name made of
@@ -5553,9 +5646,8 @@ impl RuntimeTraceApi {
             return;
         };
         let source = self
-            .graph_images
-            .get(&source_key)
-            .map(|image| crop_decoded_image(image, source_region));
+            .graph_image_for_cpu(&source_key)
+            .map(|image| crop_decoded_image(&image, source_region));
         let mask = self.graph_bitmap_image(mask_bitmap);
         let Some(masked) = source
             .as_ref()
@@ -7409,7 +7501,21 @@ impl RuntimeTraceApi {
         self.tick_native_user_state(elapsed_ms);
         self.tick_native_effect_state(elapsed_ms);
         let movie_elapsed_ms = elapsed_ms.min(i32::MAX as u64) as i32;
-        for update in self.graph_effects.tick_movies(movie_elapsed_ms) {
+        let gpu_movie = self.gpu_movie_enabled.then(|| self.active_global_movie_handle()).flatten();
+        let (updates, yuv) = self.graph_effects.tick_movie_frames(movie_elapsed_ms, gpu_movie);
+        let active = self.active_global_movie_handle();
+        if self.gpu_movie_frame.as_ref().is_some_and(|(handle, _, _)| Some(*handle) != active) {
+            self.gpu_movie_frame = None;
+        }
+        if let Some((handle, frame)) = gpu_movie.filter(|id| Some(*id) == active).zip(yuv) {
+            let revision = self.next_graph_image_revision;
+            self.next_graph_image_revision = revision.wrapping_add(1).max(1);
+            self.gpu_movie_frame = Some((handle, revision, frame));
+        }
+        for update in updates {
+            if self.gpu_movie_frame.as_ref().is_some_and(|(id, _, _)| *id == update.bitmap) {
+                self.gpu_movie_frame = None;
+            }
             // sub_45C260 -> sub_408AA0 -> sub_497060(0x10000, slot, 0):
             // every delivered sample is a native event; sysmsg._bp posts it
             // to moviemngr._bp, which counts frames at record +52 and
@@ -8522,11 +8628,6 @@ impl RuntimeTraceApi {
             self.ensure_graph_image_materialized(&sk);
         }
         let key = format!("runtime:transition:{node}");
-        let mut out_image = self.graph_images.remove(&key).unwrap_or(DecodedImage {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-        });
         let format = self
             .bitmap_formats
             .get(&transition.primary_resource)
@@ -8534,6 +8635,16 @@ impl RuntimeTraceApi {
             .filter(|format| {
                 self.bitmap_formats.get(&transition.secondary_resource) == Some(format)
             });
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if let Some((width, height)) = self.store_mac_scene_crossfade(node, &key, transition, format) {
+            self.set_transition_node_image_binding(node, &key, width as f32, height as f32);
+            return Some(key);
+        }
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        self.metal_crossfades.remove(&key);
+        let mut out_image = self.graph_images.remove(&key).unwrap_or(DecodedImage {
+            width: 0, height: 0, rgba: Vec::new(),
+        });
         let image = {
             let primary = self.graph_bitmap_pixels(transition.primary_resource)?;
             let secondary = self.graph_bitmap_pixels(transition.secondary_resource)?;
@@ -8573,8 +8684,13 @@ impl RuntimeTraceApi {
         let width = image.width as f32;
         let height = image.height as f32;
         self.store_graph_image(key.clone(), image);
+        self.set_transition_node_image_binding(node, &key, width, height);
+        Some(key)
+    }
+
+    fn set_transition_node_image_binding(&mut self, node: i32, key: &str, width: f32, height: f32) {
         if let Some(layer) = self.graph_layers.get_mut(&node) {
-            layer.key = key.clone();
+            layer.key = key.to_owned();
             layer.width = width;
             layer.height = height;
             layer.src_x = 0.0;
@@ -8584,7 +8700,7 @@ impl RuntimeTraceApi {
             self.graph_node_sources.entry(node)
         {
             e.insert((
-                key.clone(),
+                key.to_owned(),
                 RuntimeClipRect {
                     x: 0.0,
                     y: 0.0,
@@ -8594,7 +8710,6 @@ impl RuntimeTraceApi {
             ));
             self.refresh_graph_node_mask(node);
         }
-        Some(key)
     }
 
     fn graph_object_alpha_debug_state(&self, object: i32) -> (i32, i32, f32) {
@@ -8789,10 +8904,8 @@ impl RuntimeTraceApi {
             self.graph_transition_nodes.remove(&node);
             return false;
         };
-        let (width, height) = self
-            .graph_images
-            .get(&key)
-            .map(|image| (image.width as f32, image.height as f32))
+        let (width, height) = self.graph_image_dimensions(&key)
+            .map(|(width, height)| (width as f32, height as f32))
             .unwrap_or_default();
         self.text_nodes.remove(&node);
         // 90:58 configures the existing CDspObjSprite itself. It does not
@@ -9270,22 +9383,22 @@ impl RuntimeTraceApi {
                 .or_else(|| self.message_control_layer_draw_key(*layer_id, layer))
                 .or_else(|| raw_sprite.then_some(primary_key).flatten())
                 .unwrap_or(layer.key.as_str());
-            let Some(image) = self.graph_images.get(draw_key) else {
+            let Some((image_width, image_height)) = self.graph_image_dimensions(draw_key) else {
                 continue;
             };
             if layer.width <= 0.0 || layer.height <= 0.0 {
                 continue;
             }
-            let src_x = layer.src_x.clamp(0.0, image.width.saturating_sub(1) as f32);
+            let src_x = layer.src_x.clamp(0.0, image_width.saturating_sub(1) as f32);
             let src_y = layer
                 .src_y
-                .clamp(0.0, image.height.saturating_sub(1) as f32);
+                .clamp(0.0, image_height.saturating_sub(1) as f32);
             // Source crop and destination scale are independent in the
             // target blitters.  `layer.width/height` are the unscaled source
             // extent; applying scale before deriving src_width/src_height
             // cropped sprites for scale < 1 instead of shrinking them.
-            let src_width = layer.width.min(image.width as f32 - src_x).max(0.0);
-            let src_height = layer.height.min(image.height as f32 - src_y).max(0.0);
+            let src_width = layer.width.min(image_width as f32 - src_x).max(0.0);
+            let src_height = layer.height.min(image_height as f32 - src_y).max(0.0);
             if src_width <= 0.0 || src_height <= 0.0 {
                 continue;
             }
@@ -10541,16 +10654,34 @@ impl RuntimeEngine {
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
         encoding.configure_vm(&mut vm);
+        let subahibi_volume_curve = cfg!(target_os = "macos")
+            && std::env::var("ETHORNELL_SUBAHIBI_VOLUME_CURVE").as_deref() == Ok("1");
+        if subahibi_volume_curve {
+            vm.enable_subahibi_volume_curve();
+        }
+        if cfg!(target_os = "macos")
+            && std::env::var("ETHORNELL_SUBAHIBI_CONFIG_FIX").as_deref() == Ok("1")
+        {
+            vm.enable_subahibi_config_fix();
+        }
         vm.start(&program);
         Ok(Self {
             vm,
             api: {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, native_root);
                 api.configure_native_sound_channels(profile.se_channels);
+                api.subahibi_volume_curve = subahibi_volume_curve;
                 api.bp_profile=profile.abi;
                 api.modern_gradient_blur = profile.modern_gradient_blur;
                 if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.native_dialog_presentation = native_dialog_presentation;
+                if cfg!(target_os = "macos") {
+                    api.dialogue_font_scale = std::env::var("ETHORNELL_DIALOGUE_SCALE")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .filter(|scale| (0.75..=1.0).contains(scale))
+                        .unwrap_or(1.0);
+                }
                 api
             },
             options: ethornell_vm::VmRunOptions {
@@ -10798,7 +10929,7 @@ impl RuntimeEngine {
         self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
         self.api.refresh_native_sprite_filters();
-        self.api.refresh_native_filters();
+        self.api.refresh_presented_native_filters();
         self.api.sweep_unreferenced_archive_images();
         report
     }
@@ -18229,6 +18360,30 @@ mod input_tests {
     fn shown_message(api: &super::RuntimeTraceApi) -> String {
         let node = api.text_runtime.target_node.unwrap();
         api.text_nodes[&node].text.clone()
+    }
+
+    #[test]
+    fn dialogue_font_scale_applies_to_body_and_its_continued_page() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = message_window(&mut api);
+        let original = api.window_text_state(Some(window));
+        api.dialogue_font_scale = 0.9;
+
+        api.start_native_message("Dialogue.".into(), Some(window));
+        let node = api.text_runtime.target_node.unwrap();
+        let size = original.font_size * 0.9;
+        assert_eq!(api.text_nodes[&node].size, size);
+        assert_eq!(api.text_nodes[&node].line_height, original.line_height);
+        assert_eq!(api.window_text_state(Some(window)).font_size, original.font_size);
+
+        api.draw_window_text_at_once(window, " Continued.", None);
+        assert_eq!(api.text_nodes[&node].size, size);
+
+        api.clear_window_text(window);
+        api.draw_window_text_at_once(window, "Standalone text.", None);
+        assert_eq!(api.text_nodes[&node].size, original.font_size);
     }
 
     #[test]
@@ -28218,6 +28373,8 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     Some(archive_name.to_ascii_lowercase()),
                     resource_name.to_ascii_lowercase(),
                 );
+                #[cfg(target_os = "macos")]
+                self.finish_mac_bitmap_preload(&preload_key);
                 let preloaded = match self.graph_blob_cache.remove(&preload_key) {
                     Some(bytes) => {
                         if let Some(cache) = self.graph_dc_cache.as_mut() {
