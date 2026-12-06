@@ -4,6 +4,7 @@ use crate::shared::{
 };
 use crate::{FontFallback, PresentationScale, RenderCommand, TextGlow, TextStyleSpan, TextureHandle, TextureId};
 use ab_glyph::FontArc;
+use block2::RcBlock;
 use ethornell_core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
 use ethornell_image::DecodedImage;
 use objc2::rc::{Retained, autoreleasepool};
@@ -13,27 +14,30 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask,
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLDrawable, MTLLibrary, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
+    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
+    MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferHandler, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable,
+    MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
     MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLStorageMode,
-    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLLoadAction,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-#[cfg(feature = "desktop-window")]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 #[cfg(feature = "desktop-window")]
 use winit::window::Window;
 
 const METAL_SHADER_SOURCE: &str = include_str!("metal_shaders.metal");
 const MAX_TEXTURE_DIMENSION_2D: u32 = 16_384;
-const VERTEX_BUFFER_SLOTS: usize = 3;
+const VERTEX_BUFFER_SLOTS: usize = 8;
+const UPLOAD_STAGING_SLOTS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenFilter {
@@ -151,6 +155,202 @@ type DrawItem = (
     bool,
 );
 
+#[derive(Default)]
+struct GpuSyncState {
+    completed_submission: AtomicU64,
+    gpu_fault: Mutex<Option<String>>,
+}
+
+struct SubmissionTracker {
+    next_id: u64,
+    submissions: u64,
+    sync: Arc<GpuSyncState>,
+}
+
+impl SubmissionTracker {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            submissions: 0,
+            sync: Arc::new(GpuSyncState::default()),
+        }
+    }
+
+    fn completed(&self) -> u64 {
+        self.sync.completed_submission.load(Ordering::Acquire)
+    }
+
+    fn check_gpu(&self) -> Result<()> {
+        let fault = self
+            .sync
+            .gpu_fault
+            .lock()
+            .map_err(|_| EthornellError::Other("Metal GPU fault mutex poisoned".into()))?;
+        if let Some(msg) = fault.as_ref() {
+            return Err(EthornellError::Other(msg.clone()));
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, cmd: &ProtocolObject<dyn MTLCommandBuffer>, label: &'static str) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let sync = Arc::clone(&self.sync);
+        let block = RcBlock::new(move |cb_ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal invokes completedHandler with a valid live MTLCommandBuffer pointer.
+            let cb = unsafe { cb_ptr.as_ref() };
+            if cb.status() == MTLCommandBufferStatus::Error {
+                let detail = cb
+                    .error()
+                    .map(|err| err.localizedDescription().to_string())
+                    .unwrap_or_else(|| "unknown Metal command buffer error".to_string());
+                tracing::error!(submission_id = id, label, %detail, "Metal command buffer failed");
+                if let Ok(mut fault) = sync.gpu_fault.lock() {
+                    fault.get_or_insert_with(|| {
+                        format!("Metal GPU error on {label} (submission #{id}): {detail}")
+                    });
+                }
+            }
+            sync.completed_submission.fetch_max(id, Ordering::Release);
+        });
+        // SAFETY: Objective-C addCompletedHandler retains/copies the block.
+        unsafe {
+            cmd.addCompletedHandler(RcBlock::as_ptr(&block) as MTLCommandBufferHandler);
+        }
+        cmd.commit();
+        self.submissions += 1;
+        id
+    }
+}
+
+struct TrackedBuffer {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    capacity: usize,
+    last_used_submission: u64,
+}
+
+struct BufferPool {
+    slots: Vec<TrackedBuffer>,
+    max_slots: usize,
+    label: &'static str,
+}
+
+impl BufferPool {
+    fn new(max_slots: usize, label: &'static str) -> Self {
+        Self {
+            slots: Vec::with_capacity(max_slots),
+            max_slots: max_slots.max(1),
+            label,
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        min_bytes: usize,
+        tracker: &SubmissionTracker,
+    ) -> Result<usize> {
+        let needed = min_bytes.max(16);
+        let alloc_size = needed.next_power_of_two().max(4096);
+        let completed = tracker.completed();
+
+        // 1. Prefer an idle slot already large enough (smallest fit).
+        if let Some((idx, _)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.last_used_submission <= completed && slot.capacity >= needed)
+            .min_by_key(|(_, slot)| (slot.capacity, slot.last_used_submission))
+        {
+            return Ok(idx);
+        }
+
+        // 2. Reuse any idle slot by growing its buffer.
+        if let Some((idx, _)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.last_used_submission <= completed)
+            .min_by_key(|(_, slot)| slot.last_used_submission)
+        {
+            let buffer = device
+                .newBufferWithLength_options(alloc_size, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| {
+                    EthornellError::Other(format!("failed to grow Metal {} buffer", self.label))
+                })?;
+            self.slots[idx].buffer = buffer;
+            self.slots[idx].capacity = alloc_size;
+            tracing::trace!(pool = self.label, slot = idx, size = alloc_size, "grew Metal buffer slot");
+            return Ok(idx);
+        }
+
+        // 3. Allocate a new slot while below max_slots without blocking the CPU.
+        if self.slots.len() < self.max_slots {
+            let buffer = device
+                .newBufferWithLength_options(alloc_size, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| {
+                    EthornellError::Other(format!("failed to allocate Metal {} buffer", self.label))
+                })?;
+            self.slots.push(TrackedBuffer {
+                buffer,
+                capacity: alloc_size,
+                last_used_submission: 0,
+            });
+            let idx = self.slots.len() - 1;
+            tracing::trace!(pool = self.label, slot = idx, size = alloc_size, "allocated Metal buffer slot");
+            return Ok(idx);
+        }
+
+        // 4. All slots are currently in flight; wait briefly for the oldest one to complete.
+        let (oldest_idx, target_sub) = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, slot)| slot.last_used_submission)
+            .map(|(i, s)| (i, s.last_used_submission))
+            .expect("non-empty pool");
+        let start = Instant::now();
+        while tracker.completed() < target_sub {
+            tracker.check_gpu()?;
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(EthornellError::Other(format!(
+                    "timed out waiting for Metal {} slot #{oldest_idx} (submission {target_sub})",
+                    self.label
+                )));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        if self.slots[oldest_idx].capacity < needed {
+            let buffer = device
+                .newBufferWithLength_options(alloc_size, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| {
+                    EthornellError::Other(format!("failed to grow waited Metal {} buffer", self.label))
+                })?;
+            self.slots[oldest_idx].buffer = buffer;
+            self.slots[oldest_idx].capacity = alloc_size;
+        }
+        Ok(oldest_idx)
+    }
+
+    fn buffer(&self, slot: usize) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.slots[slot].buffer
+    }
+
+    fn write(&self, slot: usize, offset: usize, data: &[u8]) {
+        let entry = &self.slots[slot];
+        debug_assert!(offset.saturating_add(data.len()) <= entry.capacity);
+        // SAFETY: slot is idle (acquired after completion check) and bounds are verified.
+        unsafe {
+            let dst = entry.buffer.contents().as_ptr().cast::<u8>().add(offset);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        }
+    }
+
+    fn mark_used(&mut self, slot: usize, submission_id: u64) {
+        self.slots[slot].last_used_submission = submission_id;
+    }
+}
+
 struct TextureRecord {
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     width: u32,
@@ -158,6 +358,7 @@ struct TextureRecord {
     opaque: bool,
     render_target: bool,
     content_revision: u64,
+    last_sampled_submission: u64,
 }
 
 struct MovieYuv {
@@ -180,7 +381,7 @@ pub struct Renderer<'w> {
     present_pending: bool,
     logical_scene: Option<TextureHandle>,
     logical_stamp: Option<(ClearColor, Vec<(RenderCommand, Option<u64>)>)>,
-    gpu_submissions: u64,
+    tracker: SubmissionTracker,
     presentations: u64,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -211,7 +412,8 @@ pub struct Renderer<'w> {
     virtual_height: f32,
     surface_suspended: bool,
     surface_config_pending: bool,
-    vertex_buffers: [Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>; VERTEX_BUFFER_SLOTS],
+    vertex_pool: BufferPool,
+    upload_pool: BufferPool,
     screen_filters: BTreeMap<TextureId, ScreenFilter>,
     screen_filter_targets: Option<ScreenFilterTargets>,
     movie_yuv: Option<MovieYuv>,
@@ -294,7 +496,7 @@ impl<'w> Renderer<'w> {
             present_pending: true,
             logical_scene: None,
             logical_stamp: None,
-            gpu_submissions: 0,
+            tracker: SubmissionTracker::new(),
             presentations: 0,
             device,
             queue,
@@ -325,7 +527,8 @@ impl<'w> Renderer<'w> {
             virtual_height: 720.0,
             surface_suspended: false,
             surface_config_pending: true,
-            vertex_buffers: [None, None, None],
+            vertex_pool: BufferPool::new(VERTEX_BUFFER_SLOTS, "vertex"),
+            upload_pool: BufferPool::new(UPLOAD_STAGING_SLOTS, "upload"),
             screen_filters: BTreeMap::new(),
             screen_filter_targets: None,
             movie_yuv: None,
@@ -511,7 +714,7 @@ impl<'w> Renderer<'w> {
                     sizes[0].0,
                     sizes[0].1,
                     MTLPixelFormat::R8Uint,
-                    MTLStorageMode::Shared,
+                    MTLStorageMode::Private,
                     MTLTextureUsage::ShaderRead,
                 )?,
                 create_texture(
@@ -519,7 +722,7 @@ impl<'w> Renderer<'w> {
                     sizes[1].0,
                     sizes[1].1,
                     MTLPixelFormat::R8Uint,
-                    MTLStorageMode::Shared,
+                    MTLStorageMode::Private,
                     MTLTextureUsage::ShaderRead,
                 )?,
                 create_texture(
@@ -527,7 +730,7 @@ impl<'w> Renderer<'w> {
                     sizes[2].0,
                     sizes[2].1,
                     MTLPixelFormat::R8Uint,
-                    MTLStorageMode::Shared,
+                    MTLStorageMode::Private,
                     MTLTextureUsage::ShaderRead,
                 )?,
             ];
@@ -549,6 +752,7 @@ impl<'w> Renderer<'w> {
                     opaque: true,
                     render_target: true,
                     content_revision: 0,
+                    last_sampled_submission: 0,
                 },
             );
             self.movie_yuv = Some(MovieYuv {
@@ -557,19 +761,78 @@ impl<'w> Renderer<'w> {
             });
         }
 
-        let movie = self.movie_yuv.as_ref().unwrap();
-        for i in 0..3 {
-            let (w, h) = sizes[i];
-            upload_texture_bytes(&movie.planes[i], w, h, planes[i], strides[i]);
+        // Pack all 3 YUV planes into one completion-tracked staging buffer so
+        // rapid frames never overwrite GPU-in-flight plane storage in place.
+        let mut plane_layout = [(0usize, 0usize); 3];
+        let mut total_staging = 0usize;
+        for (i, (w, h)) in sizes.into_iter().enumerate() {
+            total_staging = align_up(total_staging, 16);
+            let row_bytes = align_up(w as usize, 4);
+            plane_layout[i] = (total_staging, row_bytes);
+            total_staging += row_bytes * h as usize;
         }
+        let staging_slot = self
+            .upload_pool
+            .acquire(&self.device, total_staging, &self.tracker)?;
+        for (i, (w, h)) in sizes.into_iter().enumerate() {
+            let (base_offset, dst_row_bytes) = plane_layout[i];
+            let w_usize = w as usize;
+            let src_stride = strides[i];
+            if src_stride == dst_row_bytes && src_stride == w_usize {
+                self.upload_pool
+                    .write(staging_slot, base_offset, &planes[i][..w_usize * h as usize]);
+            } else {
+                for row in 0..h as usize {
+                    let src_start = row * src_stride;
+                    self.upload_pool.write(
+                        staging_slot,
+                        base_offset + row * dst_row_bytes,
+                        &planes[i][src_start..src_start + w_usize],
+                    );
+                }
+            }
+        }
+
+        let movie = self.movie_yuv.as_ref().unwrap();
         let output_id = movie.output.id;
         let output_handle = movie.output.clone();
-        autoreleasepool(|_| -> Result<()> {
+        let sub_id = autoreleasepool(|_| -> Result<u64> {
             let cmd = self.queue.commandBuffer().ok_or_else(|| {
                 EthornellError::Other("failed to create Metal command buffer for movie YUV".into())
             })?;
-            let pass_desc =
-                make_render_pass_descriptor(&self.textures[&output_id].texture, MTLLoadAction::Clear, ClearColor::BLACK);
+            let blit = cmd.blitCommandEncoder().ok_or_else(|| {
+                EthornellError::Other("failed to create Metal blit encoder for movie YUV".into())
+            })?;
+            let staging_buf = self.upload_pool.buffer(staging_slot);
+            for (i, (w, h)) in sizes.into_iter().enumerate() {
+                let (offset, row_bytes) = plane_layout[i];
+                let image_bytes = row_bytes * h as usize;
+                // SAFETY: staging_buf is idle until `sub_id` completes, and bounds are verified.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        staging_buf,
+                        offset,
+                        row_bytes,
+                        image_bytes,
+                        MTLSize {
+                            width: w as usize,
+                            height: h as usize,
+                            depth: 1,
+                        },
+                        &*movie.planes[i],
+                        0,
+                        0,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                    );
+                }
+            }
+            blit.endEncoding();
+
+            let pass_desc = make_render_pass_descriptor(
+                &self.textures[&output_id].texture,
+                MTLLoadAction::Clear,
+                ClearColor::BLACK,
+            );
             let encoder = cmd.renderCommandEncoderWithDescriptor(&pass_desc).ok_or_else(|| {
                 EthornellError::Other("failed to create Metal encoder for movie YUV".into())
             })?;
@@ -581,15 +844,15 @@ impl<'w> Renderer<'w> {
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
             encoder.endEncoding();
-            cmd.commit();
-            Ok(())
+            Ok(self.tracker.commit(&cmd, "movie-yuv420"))
         })?;
-        self.gpu_submissions += 1;
+        self.upload_pool.mark_used(staging_slot, sub_id);
         if let Some(record) = self.textures.get_mut(&output_id) {
             record.content_revision = record.content_revision.wrapping_add(1);
+            record.last_sampled_submission = sub_id;
         }
         self.present_pending = true;
-        tracing::trace!(width, height, "converted MPEG YUV420 on native Metal");
+        tracing::trace!(width, height, submission = sub_id, "converted MPEG YUV420 on native Metal");
         Ok(output_handle)
     }
 
@@ -644,25 +907,82 @@ impl<'w> Renderer<'w> {
         self.check_gpu()?;
         validate_rgba(image)?;
         validate_surface_size(image.width, image.height, MAX_TEXTURE_DIMENSION_2D)?;
+        let in_flight = self.textures.get(&handle.id).is_some_and(|record| {
+            record.width == image.width
+                && record.height == image.height
+                && !record.render_target
+                && record.last_sampled_submission > self.tracker.completed()
+        });
         let can_reuse = self.textures.get(&handle.id).is_some_and(|record| {
             record.width == image.width
                 && record.height == image.height
                 && !record.render_target
         });
         if can_reuse {
-            let record = self
-                .textures
-                .get_mut(&handle.id)
-                .ok_or_else(|| EthornellError::Parse("unknown texture handle".into()))?;
-            upload_texture_bytes(
-                &record.texture,
-                image.width,
-                image.height,
-                &image.rgba,
-                image.width as usize * 4,
-            );
-            record.content_revision = record.content_revision.wrapping_add(1);
-            record.opaque = known_opaque.unwrap_or_else(|| is_rgba_opaque(&image.rgba));
+            let mut upload_sub = None;
+            if in_flight {
+                let bytes_per_row = image.width as usize * 4;
+                let staging_slot =
+                    self.upload_pool
+                        .acquire(&self.device, image.rgba.len(), &self.tracker)?;
+                self.upload_pool.write(staging_slot, 0, &image.rgba);
+                let staging_buf = self.upload_pool.buffer(staging_slot);
+                let target_tex = &self.textures[&handle.id].texture;
+                let sub_id = autoreleasepool(|_| -> Result<u64> {
+                    let cmd = self.queue.commandBuffer().ok_or_else(|| {
+                        EthornellError::Other(
+                            "failed to create Metal command buffer for RGBA update".into(),
+                        )
+                    })?;
+                    let blit = cmd.blitCommandEncoder().ok_or_else(|| {
+                        EthornellError::Other(
+                            "failed to create Metal blit encoder for RGBA update".into(),
+                        )
+                    })?;
+                    // SAFETY: staging_buf is idle until `sub_id` completes; image_bytes == image.rgba.len().
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            staging_buf,
+                            0,
+                            bytes_per_row,
+                            image.rgba.len(),
+                            MTLSize {
+                                width: image.width as usize,
+                                height: image.height as usize,
+                                depth: 1,
+                            },
+                            target_tex,
+                            0,
+                            0,
+                            MTLOrigin { x: 0, y: 0, z: 0 },
+                        );
+                    }
+                    blit.endEncoding();
+                    Ok(self.tracker.commit(&cmd, "rgba-texture-update"))
+                })?;
+                self.upload_pool.mark_used(staging_slot, sub_id);
+                upload_sub = Some(sub_id);
+                tracing::trace!(texture = handle.id, submission = sub_id, "ordered blit update for in-flight RGBA texture");
+            } else {
+                let record = self
+                    .textures
+                    .get(&handle.id)
+                    .ok_or_else(|| EthornellError::Parse("unknown texture handle".into()))?;
+                upload_texture_bytes(
+                    &record.texture,
+                    image.width,
+                    image.height,
+                    &image.rgba,
+                    image.width as usize * 4,
+                );
+            }
+            if let Some(record) = self.textures.get_mut(&handle.id) {
+                record.content_revision = record.content_revision.wrapping_add(1);
+                record.opaque = known_opaque.unwrap_or_else(|| is_rgba_opaque(&image.rgba));
+                if let Some(sub_id) = upload_sub {
+                    record.last_sampled_submission = sub_id;
+                }
+            }
         } else {
             let mut record = self.create_texture_record(image, known_opaque)?;
             record.content_revision = self
@@ -685,7 +1005,7 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn check_gpu(&self) -> Result<()> {
-        Ok(())
+        self.tracker.check_gpu()
     }
 
     pub fn supports_screen_filters(&self) -> bool {
@@ -751,6 +1071,7 @@ impl<'w> Renderer<'w> {
                     opaque: false,
                     render_target: true,
                     content_revision: 0,
+                    last_sampled_submission: 0,
                 },
             );
         }
@@ -760,7 +1081,7 @@ impl<'w> Renderer<'w> {
             color: [(format >> 16) & 255, (format >> 8) & 255, format & 255, 0],
             settings: [-2, level, 0, 1],
         };
-        autoreleasepool(|_| -> Result<()> {
+        let sub_id = autoreleasepool(|_| -> Result<u64> {
             let cmd = self.queue.commandBuffer().ok_or_else(|| {
                 EthornellError::Other("failed to create Metal command buffer for crossfade".into())
             })?;
@@ -772,15 +1093,18 @@ impl<'w> Renderer<'w> {
                 &self.textures[&id].texture,
                 &uniform,
             )?;
-            cmd.commit();
-            Ok(())
+            Ok(self.tracker.commit(&cmd, "sprite-crossfade"))
         })?;
-        self.gpu_submissions += 1;
+        for tex_id in [primary.id, secondary.id, id] {
+            if let Some(record) = self.textures.get_mut(&tex_id) {
+                record.last_sampled_submission = sub_id;
+            }
+        }
         if let Some(record) = self.textures.get_mut(&id) {
             record.content_revision = revision;
         }
         self.present_pending = true;
-        tracing::trace!(width, height, "encoded sprite crossfade on native Metal");
+        tracing::trace!(width, height, submission = sub_id, "encoded sprite crossfade on native Metal");
         Ok(TextureHandle { id, width, height })
     }
 
@@ -835,7 +1159,7 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn presentation_counts(&self) -> (u64, u64) {
-        (self.gpu_submissions, self.presentations)
+        (self.tracker.submissions, self.presentations)
     }
 
     pub fn render(&mut self) -> Result<()> {
@@ -1165,40 +1489,21 @@ impl<'w> Renderer<'w> {
             }
         }
 
-        let vertex_slot = (self.presentations as usize) % VERTEX_BUFFER_SLOTS;
-        if !frame_vertices.is_empty() {
+        let vertex_slot = if !frame_vertices.is_empty() {
             let bytes: &[u8] = bytemuck::cast_slice(&frame_vertices);
-            let grow = self.vertex_buffers[vertex_slot]
-                .as_ref()
-                .is_none_or(|(_, cap)| *cap < bytes.len());
-            if grow {
-                let cap = bytes.len().next_power_of_two().max(4096);
-                let buffer = self
-                    .device
-                    .newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)
-                    .ok_or_else(|| {
-                        EthornellError::Other("failed to allocate Metal vertex buffer".into())
-                    })?;
-                self.vertex_buffers[vertex_slot] = Some((buffer, cap));
-                tracing::trace!(size = cap, slot = vertex_slot, "allocated native Metal vertex buffer");
-            }
-            if let Some((buffer, _)) = self.vertex_buffers[vertex_slot].as_ref() {
-                // SAFETY: StorageModeShared buffer has capacity >= bytes.len() and is not
-                // referenced by an in-flight command buffer (3-slot ring vs 2 max drawables).
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        buffer.contents().as_ptr().cast::<u8>(),
-                        bytes.len(),
-                    );
-                }
-            }
-        }
+            let slot = self
+                .vertex_pool
+                .acquire(&self.device, bytes.len(), &self.tracker)?;
+            self.vertex_pool.write(slot, 0, bytes);
+            Some(slot)
+        } else {
+            None
+        };
 
-        let presented = autoreleasepool(|_| -> Result<bool> {
+        let submission_id = autoreleasepool(|_| -> Result<Option<u64>> {
             let Some(drawable) = self.metal_layer.nextDrawable() else {
                 tracing::trace!("CAMetalLayer::nextDrawable returned nil; deferring present");
-                return Ok(false);
+                return Ok(None);
             };
             let output_texture = drawable.texture();
             let cmd = self.queue.commandBuffer().ok_or_else(|| {
@@ -1241,19 +1546,32 @@ impl<'w> Renderer<'w> {
             let drawable_ref: &ProtocolObject<dyn MTLDrawable> =
                 ProtocolObject::from_ref(&*drawable);
             cmd.presentDrawable(drawable_ref);
-            cmd.commit();
-            Ok(true)
+            Ok(Some(self.tracker.commit(&cmd, "render-frame")))
         })?;
 
-        if !presented {
+        let Some(sub_id) = submission_id else {
             return Ok(());
+        };
+        if let Some(slot) = vertex_slot {
+            self.vertex_pool.mark_used(slot, sub_id);
         }
-        self.gpu_submissions += 1;
+        for (tex_id, _, _, _, _, _) in &draw_items {
+            if let Some(record) = self.textures.get_mut(tex_id) {
+                record.last_sampled_submission = sub_id;
+            }
+        }
+        for filter in self.screen_filters.values() {
+            if let Some(mask_id) = filter.mask
+                && let Some(record) = self.textures.get_mut(&mask_id)
+            {
+                record.last_sampled_submission = sub_id;
+            }
+        }
         self.presentations += 1;
         self.logical_stamp = scene_stamp;
         self.present_pending = false;
         tracing::trace!(
-            submissions = self.gpu_submissions,
+            submissions = self.tracker.submissions,
             presentations = self.presentations,
             "presented native Metal frame"
         );
@@ -1313,6 +1631,7 @@ impl<'w> Renderer<'w> {
                     opaque: true,
                     render_target: true,
                     content_revision: 0,
+                    last_sampled_submission: 0,
                 },
             );
             self.logical_scene = Some(TextureHandle { id, width, height });
@@ -1328,7 +1647,7 @@ impl<'w> Renderer<'w> {
         target: &ProtocolObject<dyn MTLTexture>,
         load_action: MTLLoadAction,
         draw_items: &[DrawItem],
-        vertex_slot: usize,
+        vertex_slot: Option<usize>,
         target_size: (u32, u32),
     ) -> Result<()> {
         let pass_desc = make_render_pass_descriptor(target, load_action, self.clear_color);
@@ -1337,9 +1656,10 @@ impl<'w> Renderer<'w> {
             .ok_or_else(|| {
                 EthornellError::Other("failed to create Metal render command encoder".into())
             })?;
-        if let Some((buffer, _)) = self.vertex_buffers[vertex_slot].as_ref() {
+        if let Some(slot) = vertex_slot {
+            let buffer = self.vertex_pool.buffer(slot);
             unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&**buffer), 0, 0);
+                encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, 0);
             }
         }
         let mut bound_pipeline = None;
@@ -1421,7 +1741,7 @@ impl<'w> Renderer<'w> {
         cmd: &ProtocolObject<dyn MTLCommandBuffer>,
         output: &ProtocolObject<dyn MTLTexture>,
         draw_items: &[DrawItem],
-        vertex_slot: usize,
+        vertex_slot: Option<usize>,
         drawable_size: (u32, u32),
         drawable_viewport: (f32, f32, f32, f32),
     ) -> Result<bool> {
@@ -1590,8 +1910,14 @@ impl<'w> Renderer<'w> {
             opaque,
             render_target: false,
             content_revision: 0,
+            last_sampled_submission: 0,
         })
     }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
 }
 
 struct Pipelines {
@@ -2244,5 +2570,271 @@ mod tests {
         }
         // Halved toward black: B=100, G=50, R=25, A=255
         assert_eq!(&out_bytes[0..4], &[100, 50, 25, 255]);
+    }
+
+    #[test]
+    fn buffer_pool_reuses_completed_slots_and_never_overwrites_inflight() {
+        let device = MTLCreateSystemDefaultDevice().expect("Metal device available");
+        let tracker = SubmissionTracker::new();
+        let mut pool = BufferPool::new(4, "test");
+
+        // Four in-flight allocations fill the 4-slot pool without overwriting earlier slots.
+        let s0 = pool.acquire(&device, 128, &tracker).unwrap();
+        pool.mark_used(s0, 1);
+        let s1 = pool.acquire(&device, 128, &tracker).unwrap();
+        pool.mark_used(s1, 2);
+        let s2 = pool.acquire(&device, 128, &tracker).unwrap();
+        pool.mark_used(s2, 3);
+        let s3 = pool.acquire(&device, 128, &tracker).unwrap();
+        pool.mark_used(s3, 4);
+        assert_eq!((s0, s1, s2, s3), (0, 1, 2, 3));
+
+        // Once submission #2 completes, slots 0 and 1 are safe to reuse.
+        tracker.sync.completed_submission.store(2, Ordering::Release);
+        let reuse = pool.acquire(&device, 128, &tracker).unwrap();
+        assert!(reuse == 0 || reuse == 1);
+        pool.mark_used(reuse, 5);
+        let reuse2 = pool.acquire(&device, 8192, &tracker).unwrap();
+        assert!(reuse2 == 0 || reuse2 == 1);
+        assert_ne!(reuse, reuse2);
+        assert!(pool.slots[reuse2].capacity >= 8192);
+    }
+
+    #[test]
+    fn gpu_completion_fault_is_surfaced_by_check_gpu() {
+        let tracker = SubmissionTracker::new();
+        assert!(tracker.check_gpu().is_ok());
+        {
+            let mut fault = tracker.sync.gpu_fault.lock().unwrap();
+            *fault = Some("simulated Metal GPU fault".to_string());
+        }
+        let err = tracker.check_gpu().unwrap_err().to_string();
+        assert!(err.contains("simulated Metal GPU fault"));
+    }
+
+    #[test]
+    fn consecutive_movie_yuv420_blit_and_convert_wraparound() {
+        let device = MTLCreateSystemDefaultDevice().expect("Metal device available");
+        let queue = device.newCommandQueue().expect("Metal command queue");
+        let library = compile_shader_library(&device).expect("compile MSL library");
+        let pipelines = build_pipelines(&device, &library).expect("build pipelines");
+
+        let mut tracker = SubmissionTracker::new();
+        let mut pool = BufferPool::new(4, "movie-wrap");
+        // Width 6 exercises non-4-aligned chroma width (3) with align_up(w, 4) stride!
+        let (width, height) = (6u32, 4u32);
+        let y_tex = create_texture(
+            &device,
+            width,
+            height,
+            MTLPixelFormat::R8Uint,
+            MTLStorageMode::Private,
+            MTLTextureUsage::ShaderRead,
+        )
+        .unwrap();
+        let cb_tex = create_texture(
+            &device,
+            width / 2,
+            height / 2,
+            MTLPixelFormat::R8Uint,
+            MTLStorageMode::Private,
+            MTLTextureUsage::ShaderRead,
+        )
+        .unwrap();
+        let cr_tex = create_texture(
+            &device,
+            width / 2,
+            height / 2,
+            MTLPixelFormat::R8Uint,
+            MTLStorageMode::Private,
+            MTLTextureUsage::ShaderRead,
+        )
+        .unwrap();
+        let out_tex = create_texture(
+            &device,
+            width,
+            height,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Shared,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+        )
+        .unwrap();
+
+        let sizes = [(width, height), (width / 2, height / 2), (width / 2, height / 2)];
+        // 20 frames wrap a 4-slot pool 5 times back-to-back without waiting per frame.
+        // Limited-range BT.601 inputs -> expected output RGB check on the final frame.
+        let expected_y = [16u8, 40, 80, 120, 180, 235];
+        let mut last_y = 16u8;
+        for frame in 0..20 {
+            let y_val = expected_y[frame % expected_y.len()];
+            last_y = y_val;
+            let y_plane = vec![y_val; (width * height) as usize];
+            let cb_plane = vec![128u8; ((width / 2) * (height / 2)) as usize];
+            let cr_plane = vec![128u8; ((width / 2) * (height / 2)) as usize];
+            let planes = [y_plane.as_slice(), cb_plane.as_slice(), cr_plane.as_slice()];
+
+            let mut layout = [(0usize, 0usize); 3];
+            let mut total = 0usize;
+            for (i, (w, h)) in sizes.into_iter().enumerate() {
+                total = align_up(total, 16);
+                let row_bytes = align_up(w as usize, 4);
+                layout[i] = (total, row_bytes);
+                total += row_bytes * h as usize;
+            }
+            let slot = pool.acquire(&device, total, &tracker).unwrap();
+            for (i, (w, h)) in sizes.into_iter().enumerate() {
+                let (base, row_bytes) = layout[i];
+                for row in 0..h as usize {
+                    let s = row * w as usize;
+                    pool.write(slot, base + row * row_bytes, &planes[i][s..s + w as usize]);
+                }
+            }
+
+            let cmd = queue.commandBuffer().unwrap();
+            let blit = cmd.blitCommandEncoder().unwrap();
+            let buf = pool.buffer(slot);
+            let plane_texs = [&y_tex, &cb_tex, &cr_tex];
+            for (i, (w, h)) in sizes.into_iter().enumerate() {
+                let (offset, row_bytes) = layout[i];
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        buf,
+                        offset,
+                        row_bytes,
+                        row_bytes * h as usize,
+                        MTLSize {
+                            width: w as usize,
+                            height: h as usize,
+                            depth: 1,
+                        },
+                        plane_texs[i],
+                        0,
+                        0,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                    );
+                }
+            }
+            blit.endEncoding();
+
+            let pass_desc =
+                make_render_pass_descriptor(&out_tex, MTLLoadAction::Clear, ClearColor::BLACK);
+            let enc = cmd.renderCommandEncoderWithDescriptor(&pass_desc).unwrap();
+            enc.setRenderPipelineState(&pipelines.movie_yuv);
+            unsafe {
+                enc.setFragmentTexture_atIndex(Some(&*y_tex), 0);
+                enc.setFragmentTexture_atIndex(Some(&*cb_tex), 1);
+                enc.setFragmentTexture_atIndex(Some(&*cr_tex), 2);
+                enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            enc.endEncoding();
+            let sub_id = tracker.commit(&cmd, "test-yuv-wrap");
+            pool.mark_used(slot, sub_id);
+        }
+
+        // Synchronize on GPU after the burst to verify completion callback & pixels.
+        let fence = queue.commandBuffer().unwrap();
+        let final_id = tracker.commit(&fence, "fence");
+        fence.waitUntilCompleted();
+        let deadline = Instant::now();
+        while tracker.completed() < final_id && deadline.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert!(tracker.completed() >= final_id);
+        tracker.check_gpu().unwrap();
+
+        let mut out_bytes = vec![0u8; (width * height * 4) as usize];
+        unsafe {
+            out_tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new_unchecked(out_bytes.as_mut_ptr().cast()),
+                width as usize * 4,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: width as usize,
+                        height: height as usize,
+                        depth: 1,
+                    },
+                },
+                0,
+            );
+        }
+        let c = i32::from(last_y).saturating_sub(16);
+        let expected_rgb = (((298 * c + 128) >> 8).clamp(0, 255)) as u8;
+        assert_eq!(&out_bytes[0..4], &[expected_rgb, expected_rgb, expected_rgb, 255]);
+    }
+
+    #[test]
+    fn consecutive_inflight_rgba_blit_updates_preserve_order() {
+        let device = MTLCreateSystemDefaultDevice().expect("Metal device available");
+        let queue = device.newCommandQueue().expect("Metal command queue");
+        let mut tracker = SubmissionTracker::new();
+        let mut pool = BufferPool::new(4, "rgba-wrap");
+
+        let (width, height) = (8u32, 8u32);
+        let tex = create_texture(
+            &device,
+            width,
+            height,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Shared,
+            MTLTextureUsage::ShaderRead,
+        )
+        .unwrap();
+
+        for i in 1u8..=16 {
+            let rgba = [i * 10, i * 11, i * 12, 255].repeat((width * height) as usize);
+            let slot = pool.acquire(&device, rgba.len(), &tracker).unwrap();
+            pool.write(slot, 0, &rgba);
+            let cmd = queue.commandBuffer().unwrap();
+            let blit = cmd.blitCommandEncoder().unwrap();
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    pool.buffer(slot),
+                    0,
+                    width as usize * 4,
+                    rgba.len(),
+                    MTLSize {
+                        width: width as usize,
+                        height: height as usize,
+                        depth: 1,
+                    },
+                    &*tex,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            blit.endEncoding();
+            let sub_id = tracker.commit(&cmd, "rgba-wrap");
+            pool.mark_used(slot, sub_id);
+        }
+
+        let fence = queue.commandBuffer().unwrap();
+        let final_id = tracker.commit(&fence, "fence");
+        fence.waitUntilCompleted();
+        let deadline = Instant::now();
+        while tracker.completed() < final_id && deadline.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert!(tracker.completed() >= final_id);
+        tracker.check_gpu().unwrap();
+
+        let mut out_bytes = vec![0u8; (width * height * 4) as usize];
+        unsafe {
+            tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new_unchecked(out_bytes.as_mut_ptr().cast()),
+                width as usize * 4,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: width as usize,
+                        height: height as usize,
+                        depth: 1,
+                    },
+                },
+                0,
+            );
+        }
+        assert_eq!(&out_bytes[0..4], &[160, 176, 192, 255]);
     }
 }
