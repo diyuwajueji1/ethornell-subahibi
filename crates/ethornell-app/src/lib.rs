@@ -42,10 +42,14 @@ mod graph_config;
 mod font_transform;
 mod game_font;
 mod graph_defaults;
+#[cfg(not(target_os = "macos"))]
 mod graph_effect;
-#[cfg(not(any(target_os = "vita", target_os = "horizon")))]
+#[cfg(target_os = "macos")]
+#[path = "graph_effect_macos.rs"]
+mod graph_effect;
+#[cfg(not(any(target_os = "macos", target_os = "vita", target_os = "horizon")))]
 mod graph_flash;
-#[cfg(any(target_os = "vita", target_os = "horizon"))]
+#[cfg(any(target_os = "macos", target_os = "vita", target_os = "horizon"))]
 #[path = "graph_flash_console.rs"]
 mod graph_flash;
 mod graph_group;
@@ -59,7 +63,10 @@ mod host_dialog;
 mod host_installer;
 pub mod host_runtime;
 mod input_state;
+#[cfg(not(target_os = "macos"))]
 mod mp4_movie;
+#[cfg(target_os = "macos")]
+mod mac_av_movie;
 mod native_background;
 mod native_background_effect;
 mod native_backml;
@@ -857,12 +864,14 @@ impl MovieBytes {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn probe_mp4(&self) -> bool {
         self.open_seekable().is_some_and(|input| {
             mp4_movie::Mp4MovieDecoder::probe(input).unwrap_or(false)
         })
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn open_seekable(&self) -> Option<rff_format::SeekInput> {
         match self {
             Self::Heap(_) => Some(Box::new(std::io::Cursor::new(self.clone()))),
@@ -1121,6 +1130,8 @@ struct RuntimeTraceApi {
     image_decode_buffer: Vec<u8>,
     graph_images: BTreeMap<String, DecodedImage>,
     lazy_graph_images: BTreeMap<String, LazyGraphImage>,
+    #[cfg(target_os = "macos")]
+    archive_image_recipes: BTreeMap<String, LazyGraphImage>,
     /// Native bitmap format associated with decoded resource images. Resource
     /// pixels are cached independently of concrete bitmap handles, so the
     /// target format selected from the CBG header must be cached with them;
@@ -1180,6 +1191,7 @@ struct RuntimeTraceApi {
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     metal_scene_filters: bool,
     gpu_movie_enabled: bool,
+    #[cfg(not(target_os = "macos"))]
     gpu_movie_frame: Option<(i32, u64, std::sync::Arc<na_mpeg2_decoder::Frame>)>,
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     metal_crossfades: BTreeMap<String, mac_scene_crossfade::MacSceneCrossfade>,
@@ -1664,6 +1676,8 @@ impl RuntimeTraceApi {
                 },
             )]),
             lazy_graph_images: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            archive_image_recipes: BTreeMap::new(),
             graph_image_formats: BTreeMap::new(),
             image_sweep_countdown: 0,
             graph_image_auxiliary_pairs: BTreeMap::new(),
@@ -1703,6 +1717,7 @@ impl RuntimeTraceApi {
             #[cfg(all(target_os = "macos", not(feature = "console")))]
             metal_scene_filters: false,
             gpu_movie_enabled: false,
+            #[cfg(not(target_os = "macos"))]
             gpu_movie_frame: None,
             #[cfg(all(target_os = "macos", not(feature = "console")))]
             metal_crossfades: BTreeMap::new(),
@@ -2098,6 +2113,8 @@ impl RuntimeTraceApi {
     }
 
     fn release_graph_image_pixels(&mut self, key: &str) -> usize {
+        #[cfg(target_os = "macos")]
+        self.archive_image_recipes.remove(key);
         let Some(image) = self.graph_images.remove(key) else {
             return 0;
         };
@@ -2107,6 +2124,22 @@ impl RuntimeTraceApi {
             return 0;
         }
         bytes
+    }
+
+    /// Release the CPU-side RGBA copy of an immutable archive bitmap once it has
+    /// been uploaded to a Metal texture, keeping its `LazyGraphImage::Archive`
+    /// recipe so rare CPU composites or save thumbnails can re-decode on demand.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn release_uploaded_archive_image(&mut self, key: &str) -> usize {
+        let Some(recipe) = self.archive_image_recipes.get(key).cloned() else {
+            return 0;
+        };
+        let Some(image) = self.graph_images.remove(key) else {
+            return 0;
+        };
+        let freed = image.rgba.len();
+        self.lazy_graph_images.insert(key.to_owned(), recipe);
+        freed
     }
 
     #[cfg(target_os = "vita")]
@@ -2478,6 +2511,7 @@ impl RuntimeTraceApi {
     }
 
     fn movie_image_for_snapshot(&self, key: &str) -> Option<std::borrow::Cow<'_, DecodedImage>> {
+        #[cfg(not(target_os = "macos"))]
         if let Some((handle, _, frame)) = self.gpu_movie_frame.as_ref()
             && self.active_global_movie_handle() == Some(*handle)
         {
@@ -2493,35 +2527,66 @@ impl RuntimeTraceApi {
         volume: i32,
         handle: i32,
     ) -> Option<(i32, i32)> {
+        #[cfg(not(target_os = "macos"))]
         if self.gpu_movie_frame.as_ref().is_some_and(|(id, _, _)| *id == handle) {
             self.gpu_movie_frame = None;
         }
-        #[cfg(feature = "console")]
-        let bytes = {
-            self.sweep_unreferenced_archive_images();
-            self.load_console_movie(archive, resource)?
-        };
-        #[cfg(not(feature = "console"))]
-        let bytes = read_runtime_movie_bytes(&self.manager, archive, resource)?;
-        if self.graph_effects.configure_media(
-            handle,
-            archive.to_string(),
-            resource.to_string(),
-            bytes,
-        ) != 0
+        #[cfg(target_os = "macos")]
         {
-            return None;
+            let game_root = game_root_path(&self.manager);
+            let mut movie_path = mac_av_movie::resolve_movie_path(&game_root, resource);
+            if movie_path.is_none()
+                && let Some(entry) = find_runtime_resource(&self.manager, archive, resource)
+            {
+                movie_path = mac_av_movie::resolve_movie_path(&game_root, &entry.entry_name);
+            }
+            let movie_path = movie_path?;
+            if self.graph_effects.configure_mac_movie(
+                handle,
+                archive.to_string(),
+                resource.to_string(),
+                movie_path,
+                volume,
+            ) != 0
+            {
+                return None;
+            }
+            let invocation = self.graph_effects.invoke(handle);
+            if invocation.status != 0 {
+                self.graph_effects.release(handle);
+                return None;
+            }
+            let _ = self.graph_effects.set_volume(handle, volume);
+            self.graph_process_handles.insert(handle);
+            return Some((handle, invocation.duration_ms));
         }
-        let invocation = self.graph_effects.invoke(handle);
-        if invocation.status != 0 {
-            self.graph_effects.release(handle);
-            return None;
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(feature = "console")]
+            let bytes = {
+                self.sweep_unreferenced_archive_images();
+                self.load_console_movie(archive, resource)?
+            };
+            #[cfg(not(feature = "console"))]
+            let bytes = read_runtime_movie_bytes(&self.manager, archive, resource)?;
+            if self.graph_effects.configure_media(
+                handle,
+                archive.to_string(),
+                resource.to_string(),
+                bytes,
+            ) != 0
+            {
+                return None;
+            }
+            let invocation = self.graph_effects.invoke(handle);
+            if invocation.status != 0 {
+                self.graph_effects.release(handle);
+                return None;
+            }
+            let _ = self.graph_effects.set_volume(handle, volume);
+            self.graph_process_handles.insert(handle);
+            Some((handle, invocation.duration_ms))
         }
-        let _ = self
-            .graph_effects
-            .set_volume(handle, volume);
-        self.graph_process_handles.insert(handle);
-        Some((handle, invocation.duration_ms))
     }
 
     /// The DirectShow movie of Graph90:F0 / Graph92:F0 while it plays.
@@ -2537,12 +2602,30 @@ impl RuntimeTraceApi {
             .or_else(||self.global_movie_handle.filter(|&h|self.graph_effects.state(h)==0))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn active_mac_movie_pixel_buffer(&self) -> Option<(*mut std::ffi::c_void, u32, u32, u64)> {
+        let handle = self.active_global_movie_handle()?;
+        self.graph_effects.movie_pixel_buffer(handle)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn active_mac_movie_revision(&self, handle: i32) -> Option<u64> {
+        let rev = self.graph_effects.movie_frame_revision(handle);
+        (rev > 0).then_some(rev)
+    }
+
     pub(crate) fn directshow_movie_draw_item(&self) -> Option<RuntimeGraphDrawItem> {
         let handle = self.active_global_movie_handle()?;
         if self.graph_effects.state(handle) != 0 {
             return None;
         }
         let key = format!("runtime:movie:{handle}");
+        #[cfg(target_os = "macos")]
+        let source_size = self
+            .graph_effects
+            .movie_size(handle)
+            .or_else(|| self.graph_images.get(&key).map(|image| (image.width, image.height)))?;
+        #[cfg(not(target_os = "macos"))]
         let source_size = self.gpu_movie_frame.as_ref().filter(|(id, _, _)| *id == handle)
             .map(|(_, _, frame)| (frame.width as u32, frame.height as u32))
             .or_else(|| self.graph_images.get(&key).map(|image| (image.width, image.height)))?;
@@ -3559,6 +3642,25 @@ impl RuntimeTraceApi {
                 RuntimeSurface::bitmap(target_id, image.width as f32, image.height as f32);
             surface.resource_id = Some(target_id);
             self.graph_surfaces.insert(target_id, surface);
+        }
+        #[cfg(target_os = "macos")]
+        let releasable_archive = self.graph_bitmap_unblend_color == 0
+            && !resource_name.contains('/')
+            && !key.starts_with("runtime:")
+            && key.contains(':')
+            && native_bitmap_format != 3
+            && cbg_format_trace.map(|v| v.0) != Some(8)
+            && !resource_name.to_ascii_lowercase().starts_with("map");
+        #[cfg(target_os = "macos")]
+        if releasable_archive {
+            self.archive_image_recipes.insert(
+                key.clone(),
+                LazyGraphImage::Archive {
+                    entry,
+                    width: image.width,
+                    height: image.height,
+                },
+            );
         }
         #[cfg(target_os = "vita")]
         let cacheable_archive = self.graph_bitmap_unblend_color == 0
@@ -7501,18 +7603,25 @@ impl RuntimeTraceApi {
         self.tick_native_user_state(elapsed_ms);
         self.tick_native_effect_state(elapsed_ms);
         let movie_elapsed_ms = elapsed_ms.min(i32::MAX as u64) as i32;
-        let gpu_movie = self.gpu_movie_enabled.then(|| self.active_global_movie_handle()).flatten();
-        let (updates, yuv) = self.graph_effects.tick_movie_frames(movie_elapsed_ms, gpu_movie);
-        let active = self.active_global_movie_handle();
-        if self.gpu_movie_frame.as_ref().is_some_and(|(handle, _, _)| Some(*handle) != active) {
-            self.gpu_movie_frame = None;
-        }
-        if let Some((handle, frame)) = gpu_movie.filter(|id| Some(*id) == active).zip(yuv) {
-            let revision = self.next_graph_image_revision;
-            self.next_graph_image_revision = revision.wrapping_add(1).max(1);
-            self.gpu_movie_frame = Some((handle, revision, frame));
-        }
+        #[cfg(target_os = "macos")]
+        let updates = self.graph_effects.tick_movies(movie_elapsed_ms);
+        #[cfg(not(target_os = "macos"))]
+        let updates = {
+            let gpu_movie = self.gpu_movie_enabled.then(|| self.active_global_movie_handle()).flatten();
+            let (updates, yuv) = self.graph_effects.tick_movie_frames(movie_elapsed_ms, gpu_movie);
+            let active = self.active_global_movie_handle();
+            if self.gpu_movie_frame.as_ref().is_some_and(|(handle, _, _)| Some(*handle) != active) {
+                self.gpu_movie_frame = None;
+            }
+            if let Some((handle, frame)) = gpu_movie.filter(|id| Some(*id) == active).zip(yuv) {
+                let revision = self.next_graph_image_revision;
+                self.next_graph_image_revision = revision.wrapping_add(1).max(1);
+                self.gpu_movie_frame = Some((handle, revision, frame));
+            }
+            updates
+        };
         for update in updates {
+            #[cfg(not(target_os = "macos"))]
             if self.gpu_movie_frame.as_ref().is_some_and(|(id, _, _)| *id == update.bitmap) {
                 self.gpu_movie_frame = None;
             }

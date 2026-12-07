@@ -26,6 +26,7 @@ use objc2_metal::{
 use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +39,75 @@ const METAL_SHADER_SOURCE: &str = include_str!("metal_shaders.metal");
 const MAX_TEXTURE_DIMENSION_2D: u32 = 16_384;
 const VERTEX_BUFFER_SLOTS: usize = 8;
 const UPLOAD_STAGING_SLOTS: usize = 16;
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVMetalTextureCacheCreate(
+        allocator: *const c_void,
+        cache_attributes: *const c_void,
+        metal_device: *const c_void,
+        texture_attributes: *const c_void,
+        cache_out: *mut *mut c_void,
+    ) -> i32;
+    fn CVMetalTextureCacheCreateTextureFromImage(
+        allocator: *const c_void,
+        texture_cache: *mut c_void,
+        source_image: *mut c_void,
+        texture_attributes: *const c_void,
+        pixel_format: usize,
+        width: usize,
+        height: usize,
+        plane_index: usize,
+        texture_out: *mut *mut c_void,
+    ) -> i32;
+    fn CVMetalTextureGetTexture(image: *mut c_void) -> *mut c_void;
+    fn CVMetalTextureCacheFlush(texture_cache: *mut c_void, options: u64);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+struct MovieCvCache {
+    cache: *mut c_void,
+    texture_id: TextureId,
+    active_cv_tex: Option<*mut c_void>,
+    retired_cv_tex: Vec<(u64, *mut c_void)>,
+}
+
+impl MovieCvCache {
+    fn reclaim(&mut self, completed: u64) {
+        let mut i = 0;
+        while i < self.retired_cv_tex.len() {
+            if self.retired_cv_tex[i].0 <= completed {
+                let (_, ptr) = self.retired_cv_tex.swap_remove(i);
+                unsafe { CFRelease(ptr) };
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        unsafe { CVMetalTextureCacheFlush(self.cache, 0) };
+    }
+}
+
+impl Drop for MovieCvCache {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.active_cv_tex.take() {
+            unsafe { CFRelease(ptr) };
+        }
+        for (_, ptr) in self.retired_cv_tex.drain(..) {
+            unsafe { CFRelease(ptr) };
+        }
+        unsafe {
+            CVMetalTextureCacheFlush(self.cache, 0);
+            CFRelease(self.cache);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenFilter {
@@ -417,6 +487,7 @@ pub struct Renderer<'w> {
     screen_filters: BTreeMap<TextureId, ScreenFilter>,
     screen_filter_targets: Option<ScreenFilterTargets>,
     movie_yuv: Option<MovieYuv>,
+    movie_cv_cache: Option<MovieCvCache>,
     #[cfg(feature = "desktop-window")]
     _window: Option<Arc<dyn Window>>,
     _marker: PhantomData<&'w ()>,
@@ -532,6 +603,7 @@ impl<'w> Renderer<'w> {
             screen_filters: BTreeMap::new(),
             screen_filter_targets: None,
             movie_yuv: None,
+            movie_cv_cache: None,
             #[cfg(feature = "desktop-window")]
             _window: None,
             _marker: PhantomData,
@@ -675,6 +747,133 @@ impl<'w> Renderer<'w> {
         if let Some(movie) = self.movie_yuv.take() {
             self.remove_texture(movie.output.id);
         }
+        if let Some(cv) = self.movie_cv_cache.as_mut() {
+            let id = cv.texture_id;
+            let last_sub = self
+                .textures
+                .remove(&id)
+                .map(|t| t.last_sampled_submission)
+                .unwrap_or(0);
+            if let Some(ptr) = cv.active_cv_tex.take() {
+                if last_sub <= self.tracker.completed() {
+                    unsafe { CFRelease(ptr) };
+                } else {
+                    cv.retired_cv_tex.push((last_sub, ptr));
+                }
+            }
+            cv.reclaim(self.tracker.completed());
+            cv.flush();
+        }
+    }
+
+    /// Zero-copy bind a CoreVideo `CVPixelBufferRef` (BGRA8Unorm, IOSurface-backed
+    /// from VideoToolbox / AVFoundation) directly into a Metal `MTLTexture` via
+    /// `CVMetalTextureCache` without any CPU pixel copy or staging buffer.
+    pub fn bind_movie_pixel_buffer(
+        &mut self,
+        pixel_buffer: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<TextureHandle> {
+        if pixel_buffer.is_null() || width == 0 || height == 0 {
+            return Err(EthornellError::Other(
+                "invalid CoreVideo pixel buffer for native Metal movie".into(),
+            ));
+        }
+        if self.movie_cv_cache.is_none() {
+            let mut cache: *mut c_void = std::ptr::null_mut();
+            let device_ptr: *const ProtocolObject<dyn MTLDevice> = Retained::as_ptr(&self.device);
+            let status = unsafe {
+                CVMetalTextureCacheCreate(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    device_ptr.cast(),
+                    std::ptr::null(),
+                    &mut cache,
+                )
+            };
+            if status != 0 || cache.is_null() {
+                return Err(EthornellError::Other(format!(
+                    "CVMetalTextureCacheCreate failed with status {status}"
+                )));
+            }
+            let texture_id = self.allocate_texture_id()?;
+            self.movie_cv_cache = Some(MovieCvCache {
+                cache,
+                texture_id,
+                active_cv_tex: None,
+                retired_cv_tex: Vec::new(),
+            });
+        }
+        let completed = self.tracker.completed();
+        let cv = self.movie_cv_cache.as_mut().expect("cv cache");
+        cv.reclaim(completed);
+
+        let mut cv_tex: *mut c_void = std::ptr::null_mut();
+        const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+        let status = unsafe {
+            CVMetalTextureCacheCreateTextureFromImage(
+                std::ptr::null(),
+                cv.cache,
+                pixel_buffer,
+                std::ptr::null(),
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                width as usize,
+                height as usize,
+                0,
+                &mut cv_tex,
+            )
+        };
+        if status != 0 || cv_tex.is_null() {
+            return Err(EthornellError::Other(format!(
+                "CVMetalTextureCacheCreateTextureFromImage failed with status {status}"
+            )));
+        }
+        let mtl_tex_ptr = unsafe { CVMetalTextureGetTexture(cv_tex) };
+        if mtl_tex_ptr.is_null() {
+            unsafe { CFRelease(cv_tex) };
+            return Err(EthornellError::Other(
+                "CVMetalTextureGetTexture returned null".into(),
+            ));
+        }
+        // SAFETY: CVMetalTextureGetTexture returns a borrowed id<MTLTexture> valid
+        // for the lifetime of `cv_tex`; retain it for `TextureRecord` while keeping
+        // `cv_tex` alive until GPU completion.
+        let texture: Retained<ProtocolObject<dyn MTLTexture>> = unsafe {
+            Retained::retain(mtl_tex_ptr.cast::<ProtocolObject<dyn MTLTexture>>())
+                .ok_or_else(|| EthornellError::Other("failed to retain CVMetalTexture".into()))?
+        };
+        let texture_id = cv.texture_id;
+        let (prev_sub, prev_rev) = self
+            .textures
+            .get(&texture_id)
+            .map(|t| (t.last_sampled_submission, t.content_revision))
+            .unwrap_or((0, 0));
+        if let Some(old_ptr) = cv.active_cv_tex.replace(cv_tex) {
+            if prev_sub <= completed {
+                unsafe { CFRelease(old_ptr) };
+            } else {
+                cv.retired_cv_tex.push((prev_sub, old_ptr));
+            }
+        }
+        self.textures.insert(
+            texture_id,
+            TextureRecord {
+                texture,
+                width,
+                height,
+                opaque: true,
+                render_target: false,
+                content_revision: prev_rev.wrapping_add(1),
+                last_sampled_submission: 0,
+            },
+        );
+        self.invalidate_presentation();
+        Ok(TextureHandle {
+            id: texture_id,
+            width,
+            height,
+        })
     }
 
     pub fn upload_movie_yuv420(

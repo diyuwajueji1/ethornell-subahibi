@@ -474,6 +474,7 @@ pub(crate) fn read_runtime_movie_bytes(
     archive: &str,
     file: &str,
 ) -> Option<super::MovieBytes> {
+    #[cfg(not(target_os = "macos"))]
     if super::mp4_movie::Mp4MovieDecoder::supports_resource(file) {
         if let Some(policy) = super::file_policy::active() {
             if !authorized_archive_arg(archive) {
@@ -821,6 +822,7 @@ mod tests {
         std::fs::write(&loose_path, b"loose file without an MP4 signature").unwrap();
         let loose = read_runtime_movie_bytes(&manager, "", movie_name).unwrap();
         assert!(matches!(loose, MovieBytes::LooseFile { .. }));
+        #[cfg(not(target_os = "macos"))]
         assert!(!loose.probe_mp4());
         drop(loose);
         std::fs::remove_file(&loose_path).unwrap();

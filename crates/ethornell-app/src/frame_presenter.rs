@@ -39,23 +39,19 @@ pub(crate) fn prepare_frame(
         let mut commands = clear_frame();
         if let Some(item) = api.directshow_movie_draw_item() {
             #[cfg(target_os = "macos")]
-            if let Some((handle, _, frame)) = api.gpu_movie_frame.as_ref()
-                && Some(*handle) == api.active_global_movie_handle()
             {
-                if let Some((_, old)) = presenter.movie_texture.take() {
-                    renderer.remove_texture(old.handle.id);
+                if let Some((pb, width, height, _)) = api.active_mac_movie_pixel_buffer() {
+                    if let Some((_, old)) = presenter.movie_texture.take() {
+                        renderer.remove_texture(old.handle.id);
+                    }
+                    let texture = renderer.bind_movie_pixel_buffer(pb, width, height)?;
+                    commands.push(texture_command(&item, &texture, graph_render_z(item.z)));
                 }
-                let texture = renderer.upload_movie_yuv420(
-                    frame.width as u32, frame.height as u32,
-                    [&frame.data_y, &frame.data_u, &frame.data_v],
-                    [frame.linesize_y, frame.linesize_u, frame.linesize_v],
-                )?;
-                commands.push(texture_command(&item, &texture, graph_render_z(item.z)));
                 presenter.schedule.commit(plan);
                 return Ok(Some(commands));
             }
-            #[cfg(target_os = "macos")]
-            renderer.release_movie_yuv();
+            #[cfg(not(target_os = "macos"))]
+            {
             let image = api.graph_images.get(&item.key).expect("movie draw image");
             check_frame_budget(2, image_bytes(image)?, 0)?;
             let revision = api.graph_image_revision(&item.key);
@@ -81,6 +77,7 @@ pub(crate) fn prepare_frame(
             }
             let (_, cached) = presenter.movie_texture.as_ref().expect("movie texture");
             commands.push(texture_command(&item, &cached.handle, graph_render_z(item.z)));
+            }
         }
         commands
     } else {
@@ -146,6 +143,7 @@ fn prepare_scene_frame(
         0,
         0,
     )?;
+    #[cfg(not(target_os = "macos"))]
     api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
     items.extend(api.native_control_draw_items());
@@ -154,34 +152,54 @@ fn prepare_scene_frame(
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     let gpu_filter_keys = filters.iter().map(|(key, _, _)| key.as_str()).collect::<BTreeSet<_>>();
     for item in &items {
-        if !api.graph_images.contains_key(&item.key) {
+        let up_to_date = textures
+            .get(&item.key)
+            .is_some_and(|cached| cached.revision == api.graph_image_revision(&item.key));
+        if !up_to_date && !api.graph_images.contains_key(&item.key) {
             api.ensure_graph_image_materialized(&item.key);
         }
     }
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     for (_, _, mask) in &filters {
         if let Some(key) = mask {
-            api.ensure_graph_image_materialized(key);
+            let up_to_date = textures
+                .get(key)
+                .is_some_and(|cached| cached.revision == api.graph_image_revision(key));
+            if !up_to_date {
+                api.ensure_graph_image_materialized(key);
+            }
         }
     }
-    let mut used = items.iter().map(|item| item.key.as_str()).collect::<BTreeSet<_>>();
+    let mut used = items.iter().map(|item| item.key.clone()).collect::<BTreeSet<_>>();
     #[cfg(all(target_os = "macos", not(feature = "console")))]
-    used.extend(filters.iter().filter_map(|(_, _, mask)| mask.as_deref()));
+    used.extend(filters.iter().filter_map(|(_, _, mask)| mask.clone()));
     #[cfg(all(target_os = "macos", not(feature = "console")))]
-    let crossfades = used.iter().filter_map(|key| api.metal_crossfades.get(*key).map(|state| (*key, state)))
+    let crossfades = used
+        .iter()
+        .filter_map(|key| api.metal_crossfades.get(key.as_str()).cloned().map(|state| (key.clone(), state)))
         .collect::<BTreeMap<_, _>>();
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     for fade in crossfades.values() {
-        used.extend([fade.primary.as_str(), fade.secondary.as_str()]);
+        for dep in [fade.primary.clone(), fade.secondary.clone()] {
+            let up_to_date = textures
+                .get(&dep)
+                .is_some_and(|cached| cached.revision == api.graph_image_revision(&dep));
+            if !up_to_date && !api.graph_images.contains_key(&dep) {
+                api.ensure_graph_image_materialized(&dep);
+            }
+            used.insert(dep);
+        }
     }
     let mut texture_bytes = 0usize;
     for key in &used {
         #[cfg(all(target_os = "macos", not(feature = "console")))]
-        if gpu_filter_keys.contains(key) {
+        if gpu_filter_keys.contains(key.as_str()) {
             continue;
         }
-        if let Some(image) = api.graph_images.get(*key) {
+        if let Some(image) = api.graph_images.get(key.as_str()) {
             texture_bytes = texture_bytes.saturating_add(image_bytes(image)?);
+        } else if let Some(cached) = textures.get(key.as_str()) {
+            texture_bytes = texture_bytes.saturating_add(cached.bytes);
         }
     }
     #[cfg(all(target_os = "macos", not(feature = "console")))]
@@ -226,7 +244,8 @@ fn prepare_scene_frame(
         .filter(|(k, cached)| {
             !used.contains(k.as_str())
                 && (!retain_idle_textures
-                    || !api.graph_images.contains_key(k.as_str())
+                    || (!api.graph_images.contains_key(k.as_str())
+                        && !api.lazy_graph_images.contains_key(k.as_str()))
                     || frame_counter.saturating_sub(cached.last_used_frame)
                         > TEXTURE_CACHE_GRACE_FRAMES)
         })
@@ -239,13 +258,13 @@ fn prepare_scene_frame(
     }
     for key in &used {
         #[cfg(all(target_os = "macos", not(feature = "console")))]
-        if gpu_filter_keys.contains(key) {
+        if gpu_filter_keys.contains(key.as_str()) {
             // This is a draw-order marker, not a CPU-rendered filter bitmap.
-            if let Some(cached) = textures.get_mut(*key) {
+            if let Some(cached) = textures.get_mut(key.as_str()) {
                 cached.last_used_frame = frame_counter;
             } else {
                 let marker = DecodedImage { width: 1, height: 1, rgba: vec![255; 4] };
-                textures.insert((*key).to_owned(), CachedGraphTexture {
+                textures.insert(key.clone(), CachedGraphTexture {
                     handle: renderer.insert_opaque_rgba(&marker)?,
                     revision: 0,
                     last_used_frame: frame_counter,
@@ -254,12 +273,20 @@ fn prepare_scene_frame(
             }
             continue;
         }
-        let Some(image) = api.graph_images.get(*key) else {
+        let revision = api.graph_image_revision(key);
+        if let Some(cached) = textures.get_mut(key.as_str())
+            && cached.revision == revision
+        {
+            cached.last_used_frame = frame_counter;
+            #[cfg(target_os = "macos")]
+            api.release_uploaded_archive_image(key);
+            continue;
+        }
+        let Some(image) = api.graph_images.get(key.as_str()) else {
             continue;
         };
-        let revision = api.graph_image_revision(key);
         let bytes = image.rgba.len();
-        match textures.get_mut(*key) {
+        match textures.get_mut(key.as_str()) {
             Some(cached) if cached.revision != revision => {
                 cached.handle = renderer.update_rgba(&cached.handle, image)?;
                 cached.revision = revision;
@@ -271,7 +298,7 @@ fn prepare_scene_frame(
             }
             None => {
                 textures.insert(
-                    (*key).to_owned(),
+                    key.clone(),
                     CachedGraphTexture {
                         handle: renderer.insert_rgba(image)?,
                         revision,
@@ -281,11 +308,13 @@ fn prepare_scene_frame(
                 );
             }
         }
+        #[cfg(target_os = "macos")]
+        api.release_uploaded_archive_image(key);
     }
     #[cfg(all(target_os = "macos", not(feature = "console")))]
-    for (key, fade) in crossfades {
+    for (key, fade) in &crossfades {
         let revision = api.graph_image_revision(key);
-        if let Some(cached) = textures.get_mut(key)
+        if let Some(cached) = textures.get_mut(key.as_str())
             && cached.revision == revision
         {
             cached.last_used_frame = frame_counter;
@@ -293,10 +322,10 @@ fn prepare_scene_frame(
         }
         let primary = &textures[&fade.primary].handle;
         let secondary = &textures[&fade.secondary].handle;
-        let previous = textures.get(key).map(|cache| &cache.handle);
+        let previous = textures.get(key.as_str()).map(|cache| &cache.handle);
         let handle = renderer.compose_crossfade(previous, primary, secondary, fade.format, fade.level)?;
         let (width, height) = fade.dimensions;
-        textures.insert(key.to_owned(), CachedGraphTexture {
+        textures.insert(key.clone(), CachedGraphTexture {
             handle, revision, last_used_frame: frame_counter,
             bytes: width as usize * height as usize * 4,
         });
