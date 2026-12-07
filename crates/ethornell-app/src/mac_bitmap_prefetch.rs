@@ -125,11 +125,20 @@ impl RuntimeTraceApi {
                 let resource = format!("{archive}:{name}");
                 if self.graph_image_dimensions(&resource).is_none() {
                     let bytes = preload_image_buffer(&bitmap.image, bitmap.format);
+                    let (width, height) = (bitmap.image.width, bitmap.image.height);
                     self.graph_image_formats.insert(resource.clone(), bitmap.format);
                     if let Some(point) = bitmap.embedded_point {
                         self.graph_image_auxiliary_pairs.insert(resource.clone(), point);
                     }
-                    self.store_graph_image(resource, bitmap.image);
+                    self.store_graph_image(resource.clone(), bitmap.image);
+                    #[cfg(all(target_os = "macos", not(feature = "console")))]
+                    if bitmap.format != 3
+                        && !name.contains('/')
+                        && !name.to_ascii_lowercase().starts_with("map")
+                        && let Some(entry) = find_runtime_resource(&self.manager, &archive, &name)
+                    {
+                        self.register_releasable_archive_recipe(&resource, entry, width, height);
+                    }
                     self.graph_blob_cache.insert(key.clone(), bytes);
                 } else {
                     self.cache_bitmap_preload(&archive, &name);

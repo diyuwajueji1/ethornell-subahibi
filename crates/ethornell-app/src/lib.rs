@@ -1130,8 +1130,6 @@ struct RuntimeTraceApi {
     image_decode_buffer: Vec<u8>,
     graph_images: BTreeMap<String, DecodedImage>,
     lazy_graph_images: BTreeMap<String, LazyGraphImage>,
-    #[cfg(target_os = "macos")]
-    archive_image_recipes: BTreeMap<String, LazyGraphImage>,
     /// Native bitmap format associated with decoded resource images. Resource
     /// pixels are cached independently of concrete bitmap handles, so the
     /// target format selected from the CBG header must be cached with them;
@@ -1190,6 +1188,16 @@ struct RuntimeTraceApi {
     native_filters: BTreeMap<i32, native_map_filter::NativeFilter>,
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     metal_scene_filters: bool,
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    metal_single_copy_images: bool,
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    archive_image_recipes: BTreeMap<String, (u64, LazyGraphImage)>,
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    cpu_image_pin_until_tick: BTreeMap<String, u64>,
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    runtime_tick_counter: u64,
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    archive_decode_counts: BTreeMap<String, u64>,
     gpu_movie_enabled: bool,
     #[cfg(not(target_os = "macos"))]
     gpu_movie_frame: Option<(i32, u64, std::sync::Arc<na_mpeg2_decoder::Frame>)>,
@@ -1676,8 +1684,6 @@ impl RuntimeTraceApi {
                 },
             )]),
             lazy_graph_images: BTreeMap::new(),
-            #[cfg(target_os = "macos")]
-            archive_image_recipes: BTreeMap::new(),
             graph_image_formats: BTreeMap::new(),
             image_sweep_countdown: 0,
             graph_image_auxiliary_pairs: BTreeMap::new(),
@@ -1716,6 +1722,16 @@ impl RuntimeTraceApi {
             native_filters: BTreeMap::new(),
             #[cfg(all(target_os = "macos", not(feature = "console")))]
             metal_scene_filters: false,
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            metal_single_copy_images: false,
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            archive_image_recipes: BTreeMap::new(),
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            cpu_image_pin_until_tick: BTreeMap::new(),
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            runtime_tick_counter: 0,
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            archive_decode_counts: BTreeMap::new(),
             gpu_movie_enabled: false,
             #[cfg(not(target_os = "macos"))]
             gpu_movie_frame: None,
@@ -2089,14 +2105,21 @@ impl RuntimeTraceApi {
         let unreferenced = self
             .graph_images
             .keys()
+            .chain(self.lazy_graph_images.keys())
             .filter(|key| {
                 !key.starts_with("runtime:") && key.contains(':') && !referenced.contains(*key)
             })
             .cloned()
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
         let mut freed = 0usize;
         for key in &unreferenced {
             freed += self.release_graph_image_pixels(key);
+            self.lazy_graph_images.remove(key);
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            {
+                self.archive_image_recipes.remove(key);
+                self.cpu_image_pin_until_tick.remove(key);
+            }
             self.graph_image_revisions.remove(key);
         }
         tracing::debug!(
@@ -2113,8 +2136,11 @@ impl RuntimeTraceApi {
     }
 
     fn release_graph_image_pixels(&mut self, key: &str) -> usize {
-        #[cfg(target_os = "macos")]
-        self.archive_image_recipes.remove(key);
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        {
+            self.archive_image_recipes.remove(key);
+            self.cpu_image_pin_until_tick.remove(key);
+        }
         let Some(image) = self.graph_images.remove(key) else {
             return 0;
         };
@@ -2126,20 +2152,103 @@ impl RuntimeTraceApi {
         bytes
     }
 
-    /// Release the CPU-side RGBA copy of an immutable archive bitmap once it has
-    /// been uploaded to a Metal texture, keeping its `LazyGraphImage::Archive`
-    /// recipe so rare CPU composites or save thumbnails can re-decode on demand.
-    #[cfg(target_os = "macos")]
+    pub(crate) fn uses_single_copy_images(&self) -> bool {
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        {
+            return self.metal_single_copy_images;
+        }
+        #[cfg(not(all(target_os = "macos", not(feature = "console"))))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    pub(crate) fn record_archive_decode(&mut self, key: &str) {
+        let count = self.archive_decode_counts.entry(key.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+        tracing::debug!(
+            target: "ethornell_app::archive_decode",
+            key,
+            count = *count,
+            "ArchiveImageDecode"
+        );
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    pub(crate) fn register_releasable_archive_recipe(
+        &mut self,
+        key: &str,
+        entry: ethornell_archive::ResourceEntry,
+        width: u32,
+        height: u32,
+    ) {
+        let revision = self.graph_image_revision(key);
+        if revision == 0 {
+            return;
+        }
+        self.archive_image_recipes.insert(
+            key.to_owned(),
+            (
+                revision,
+                LazyGraphImage::Archive {
+                    entry,
+                    width,
+                    height,
+                },
+            ),
+        );
+    }
+
+    /// Materialize `key` for an active CPU pixel consumer and pin its CPU copy
+    /// for a short tick window so repeated pixel reads or multi-frame dynamic
+    /// CPU effects reuse one decode without thrashing against Metal uploads.
+    pub(crate) fn materialize_for_cpu_use(&mut self, key: &str) -> bool {
+        const CPU_IMAGE_PIN_TICKS: u64 = 16;
+        let ok = self.ensure_graph_image_materialized(key);
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if ok && self.metal_single_copy_images {
+            let until = self.runtime_tick_counter.saturating_add(CPU_IMAGE_PIN_TICKS);
+            self.cpu_image_pin_until_tick.insert(key.to_owned(), until);
+        }
+        ok
+    }
+
+    /// Release the CPU-side RGBA copy of an immutable archive bitmap once it
+    /// has been uploaded to Metal, keeping its `LazyGraphImage::Archive` recipe
+    /// for rare snapshots, CPU consumers, or re-upload after GPU eviction.
     pub(crate) fn release_uploaded_archive_image(&mut self, key: &str) -> usize {
-        let Some(recipe) = self.archive_image_recipes.get(key).cloned() else {
-            return 0;
-        };
-        let Some(image) = self.graph_images.remove(key) else {
-            return 0;
-        };
-        let freed = image.rgba.len();
-        self.lazy_graph_images.insert(key.to_owned(), recipe);
-        freed
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        {
+            if !self.metal_single_copy_images {
+                return 0;
+            }
+            if self
+                .cpu_image_pin_until_tick
+                .get(key)
+                .is_some_and(|&until| self.runtime_tick_counter < until)
+            {
+                return 0;
+            }
+            self.cpu_image_pin_until_tick.remove(key);
+            let Some((recipe_rev, recipe)) = self.archive_image_recipes.get(key).cloned() else {
+                return 0;
+            };
+            if recipe_rev != self.graph_image_revision(key) {
+                return 0;
+            }
+            let Some(image) = self.graph_images.remove(key) else {
+                return 0;
+            };
+            let freed = image.rgba.len();
+            self.lazy_graph_images.insert(key.to_owned(), recipe);
+            freed
+        }
+        #[cfg(not(all(target_os = "macos", not(feature = "console"))))]
+        {
+            let _ = key;
+            0
+        }
     }
 
     #[cfg(target_os = "vita")]
@@ -2218,7 +2327,11 @@ impl RuntimeTraceApi {
             self.release_graph_image_pixels(key);
             self.lazy_graph_images.remove(key);
             #[cfg(all(target_os = "macos", not(feature = "console")))]
-            self.metal_crossfades.remove(key);
+            {
+                self.metal_crossfades.remove(key);
+                self.archive_image_recipes.remove(key);
+                self.cpu_image_pin_until_tick.remove(key);
+            }
             self.graph_image_revisions.remove(key);
         }
     }
@@ -2230,6 +2343,9 @@ impl RuntimeTraceApi {
         #[cfg(all(target_os = "macos", not(feature = "console")))]
         if let Some(image) = self.mac_scene_crossfade_for_cpu(key) {
             return Some(std::borrow::Cow::Owned(image));
+        }
+        if let Some(recipe) = self.lazy_graph_images.get(key) {
+            return self.eval_lazy_recipe(recipe).map(std::borrow::Cow::Owned);
         }
         None
     }
@@ -2298,7 +2414,7 @@ impl RuntimeTraceApi {
         let Some(&revision) = self.graph_image_revisions.get(key) else {
             return false;
         };
-        let Some(recipe) = self.lazy_graph_images.remove(key) else {
+        let Some(recipe) = self.lazy_graph_images.get(key).cloned() else {
             return false;
         };
         let image = match &recipe {
@@ -2317,6 +2433,10 @@ impl RuntimeTraceApi {
                 } else {
                     Vec::new()
                 };
+                #[cfg(all(target_os = "macos", not(feature = "console")))]
+                if image.is_some() {
+                    self.record_archive_decode(key);
+                }
                 image
             }
             LazyGraphImage::Crop {
@@ -2386,6 +2506,11 @@ impl RuntimeTraceApi {
     }
 
     fn store_graph_image(&mut self, key: String, image: DecodedImage) {
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        {
+            self.archive_image_recipes.remove(&key);
+            self.cpu_image_pin_until_tick.remove(&key);
+        }
         let revision = self.next_graph_image_revision;
         self.next_graph_image_revision = self.next_graph_image_revision.wrapping_add(1).max(1);
         self.store_graph_image_at_revision(key, image, revision);
@@ -2837,15 +2962,14 @@ impl RuntimeTraceApi {
     }
 
     fn graph_bitmap_pixels(&self, bitmap: i32) -> Option<std::borrow::Cow<'_, DecodedImage>> {
-        if let Some((key, region)) = self.resource_image_region(bitmap) {
-            let image = self.graph_images.get(key)?;
-            if region.x == 0.0
-                && region.y == 0.0
-                && region.width == image.width as f32
-                && region.height == image.height as f32
-            {
-                return Some(std::borrow::Cow::Borrowed(image));
-            }
+        if let Some((key, region)) = self.resource_image_region(bitmap)
+            && let Some(image) = self.graph_images.get(key)
+            && region.x == 0.0
+            && region.y == 0.0
+            && region.width == image.width as f32
+            && region.height == image.height as f32
+        {
+            return Some(std::borrow::Cow::Borrowed(image));
         }
         self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
     }
@@ -3643,7 +3767,7 @@ impl RuntimeTraceApi {
             surface.resource_id = Some(target_id);
             self.graph_surfaces.insert(target_id, surface);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
         let releasable_archive = self.graph_bitmap_unblend_color == 0
             && !resource_name.contains('/')
             && !key.starts_with("runtime:")
@@ -3651,23 +3775,19 @@ impl RuntimeTraceApi {
             && native_bitmap_format != 3
             && cbg_format_trace.map(|v| v.0) != Some(8)
             && !resource_name.to_ascii_lowercase().starts_with("map");
-        #[cfg(target_os = "macos")]
-        if releasable_archive {
-            self.archive_image_recipes.insert(
-                key.clone(),
-                LazyGraphImage::Archive {
-                    entry,
-                    width: image.width,
-                    height: image.height,
-                },
-            );
-        }
         #[cfg(target_os = "vita")]
         let cacheable_archive = self.graph_bitmap_unblend_color == 0
             && !resource_name.contains('/')
             && !key.starts_with("runtime:")
             && key.contains(':');
+        let (width, height) = (image.width, image.height);
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        self.record_archive_decode(&key);
         self.store_graph_image(key.clone(), image);
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        if releasable_archive {
+            self.register_releasable_archive_recipe(&key, entry, width, height);
+        }
         #[cfg(target_os = "vita")]
         if cacheable_archive {
             self.immutable_archive_image_keys.insert(key);
@@ -9621,20 +9741,20 @@ impl RuntimeTraceApi {
                 .map(RuntimeGraphObjectProperties::opacity)
                 .unwrap_or(rain.opacity);
             let z = self.display_tree.chain_depth(rain.handle).unwrap_or(rain.z);
-            let Some(image) = self.graph_images.get(key) else {
+            let Some((image_width, image_height)) = self.graph_image_dimensions(key) else {
                 continue;
             };
-            let src_x = region.x.clamp(0.0, image.width.saturating_sub(1) as f32);
-            let src_y = region.y.clamp(0.0, image.height.saturating_sub(1) as f32);
+            let src_x = region.x.clamp(0.0, image_width.saturating_sub(1) as f32);
+            let src_y = region.y.clamp(0.0, image_height.saturating_sub(1) as f32);
             let src_width = rain
                 .width
                 .min(region.width)
-                .min(image.width as f32 - src_x)
+                .min(image_width as f32 - src_x)
                 .max(0.0);
             let src_height = rain
                 .height
                 .min(region.height)
-                .min(image.height as f32 - src_y)
+                .min(image_height as f32 - src_y)
                 .max(0.0);
             if src_width <= 0.0 || src_height <= 0.0 || opacity <= 0.001 {
                 continue;
@@ -10182,7 +10302,7 @@ impl RuntimeTraceApi {
             if native_title_layers.contains(key) {
                 continue;
             }
-            let Some(image) = self.graph_images.get(key) else {
+            let Some((image_width, image_height)) = self.graph_image_dimensions(key) else {
                 continue;
             };
             items.push(RuntimeGraphDrawItem {
@@ -10190,12 +10310,12 @@ impl RuntimeTraceApi {
                 key: key.to_string(),
                 x: 0.0,
                 y: 0.0,
-                width: image.width as f32,
-                height: image.height as f32,
+                width: image_width as f32,
+                height: image_height as f32,
                 src_x: 0.0,
                 src_y: 0.0,
-                src_width: image.width as f32,
-                src_height: image.height as f32,
+                src_width: image_width as f32,
+                src_height: image_height as f32,
                 opacity: 1.0,
                 ignore_source_alpha: false,
                 rotation_degrees: 0.0,
@@ -11032,8 +11152,14 @@ impl RuntimeEngine {
         self.api.defer_mode5_resync = prev_defer_mode5;
         self.api.flush_deferred_backf();
         self.api.flush_deferred_mode5();
+        #[cfg(all(target_os = "macos", not(feature = "console")))]
+        {
+            self.api.runtime_tick_counter = self.api.runtime_tick_counter.saturating_add(1);
+        }
         self.api.sync_display_tree_from_runtime();
-        self.api.materialize_active_draw_images();
+        if !self.api.uses_single_copy_images() {
+            self.api.materialize_active_draw_images();
+        }
         self.api.refresh_aux_masked_sprites();
         self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
@@ -19458,6 +19584,168 @@ mod input_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(all(target_os = "macos", not(feature = "console")))]
+    #[test]
+    fn metal_single_copy_archive_images_avoid_redecode_and_preserve_cpu_paths() {
+        use ethornell_vm::GraphApi;
+
+        const KEY: &str = "ui.arc:sheet";
+        const MAP_KEY: &str = "ui.arc:map01";
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-metal-single-copy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make_raw_bgi = |bpp: u16, pixels: &[u8]| {
+            let mut img = vec![0; 16];
+            img[0..2].copy_from_slice(&2u16.to_le_bytes());
+            img[2..4].copy_from_slice(&1u16.to_le_bytes());
+            img[4..6].copy_from_slice(&bpp.to_le_bytes());
+            img[8..10].copy_from_slice(&2u16.to_le_bytes());
+            img.extend_from_slice(pixels);
+            img
+        };
+        let sheet_img = make_raw_bgi(32, &[0, 0, 255, 255, 0, 255, 0, 255]);
+        let map_img = make_raw_bgi(32, &[255, 0, 0, 255, 255, 0, 0, 255]);
+        let mut archive = b"PackFile    ".to_vec();
+        archive.extend(2u32.to_le_bytes());
+        let mut r1 = [0u8; 0x20];
+        r1[..5].copy_from_slice(b"sheet");
+        r1[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+        r1[0x14..0x18].copy_from_slice(&(sheet_img.len() as u32).to_le_bytes());
+        let mut r2 = [0u8; 0x20];
+        r2[..5].copy_from_slice(b"map01");
+        r2[0x10..0x14].copy_from_slice(&(sheet_img.len() as u32).to_le_bytes());
+        r2[0x14..0x18].copy_from_slice(&(map_img.len() as u32).to_le_bytes());
+        archive.extend(r1);
+        archive.extend(r2);
+        archive.extend(&sheet_img);
+        archive.extend(&map_img);
+        std::fs::write(root.join("ui.arc"), archive).unwrap();
+
+        let manager = ethornell_archive::ResourceManager::open_game(&root).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.screen_width = 2;
+        api.screen_height = 1;
+
+        assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
+        assert!(api.load_graph_image_resource(102, "ui.arc", "map01"));
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(1));
+
+        // Disabled by default (CpuPresenter / headless safety).
+        assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        assert!(api.graph_images.contains_key(KEY));
+
+        // Enable macOS native Metal single-copy mode.
+        api.metal_single_copy_images = true;
+        // Map resources are excluded from post-upload CPU release.
+        assert_eq!(api.release_uploaded_archive_image(MAP_KEY), 0);
+        assert!(api.graph_images.contains_key(MAP_KEY));
+
+        api.display_tree.register(201, super::NativeDisplayKind::Sprite);
+        api.graph_layers.insert(
+            201,
+            super::RuntimeGraphLayer {
+                hit_id: 201,
+                owner_object: Some(201),
+                key: KEY.into(),
+                target_surface: None,
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 1.0,
+                src_x: 0.0,
+                src_y: 0.0,
+                opacity: 1.0,
+                z: 0,
+                enabled: true,
+                transform_x: 0.0,
+                transform_y: 0.0,
+                transform_z: 0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_degrees: 0.0,
+                clip: None,
+            },
+        );
+        let revision = api.graph_image_revision(KEY);
+        assert!(revision > 0);
+
+        // First upload releases CPU copy; steady-state draw listing & ticks do 0 decodes.
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        assert!(!api.graph_images.contains_key(KEY));
+        assert!(api.lazy_graph_images.contains_key(KEY));
+        assert_eq!(api.graph_image_revision(KEY), revision);
+        assert_eq!(api.graph_image_dimensions(KEY), Some((2, 1)));
+        for _ in 0..30 {
+            api.runtime_tick_counter += 1;
+            let items = api.graph_output_draw_items();
+            assert!(items.iter().any(|item| item.key == KEY && item.width == 2.0 && item.height == 1.0));
+            assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        }
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(1));
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // One-shot snapshot (e.g. save thumbnail) decodes transiently without repopulating graph_images.
+        let frame = super::snapshot::compose_runtime_frame(&api, false);
+        assert_eq!(&frame.rgba[0..4], &RED);
+        assert_eq!(&frame.rgba[4..8], &GREEN);
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // GPU eviction reload: re-materializes once (+1 decode) at same revision, then releases again.
+        assert!(api.ensure_graph_image_materialized(KEY));
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(2));
+        assert_eq!(api.graph_image_revision(KEY), revision);
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // Repeated read_bitmap_pixel calls materialize once (+1 decode), stay pinned during burst,
+        // and release again once ticks advance past the CPU pin lease.
+        for _ in 0..100 {
+            assert_eq!(api.read_bitmap_pixel(101, 0, 0), Some(RED));
+            assert_eq!(api.read_bitmap_pixel(101, 1, 0), Some(GREEN));
+            assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        }
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(3));
+        assert!(api.graph_images.contains_key(KEY));
+        api.runtime_tick_counter += 32;
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // Script pixel mutation invalidates archive recipe and keeps modified pixels resident.
+        assert!(api.replace_graph_bitmap_pixels(
+            101,
+            DecodedImage {
+                width: 2,
+                height: 1,
+                rgba: [BLUE, BLUE].concat(),
+            },
+        ));
+        assert_ne!(api.graph_image_revision(KEY), revision);
+        assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        assert_eq!(&api.graph_images[KEY].rgba[0..4], &BLUE);
+
+        // Unreferenced released archive images are swept cleanly.
+        api.graph_layers.remove(&201);
+        api.graph_resources.remove(&101);
+        api.evict_graph_image_if_unreferenced(KEY);
+        assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        api.graph_resources.remove(&101);
+        api.image_sweep_countdown = 0;
+        api.sweep_unreferenced_archive_images();
+        assert!(!api.lazy_graph_images.contains_key(KEY));
+        assert!(!api.archive_image_recipes.contains_key(KEY));
+
+        drop(api);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn cached_resource_load_preserves_recovered_native_bitmap_format() {
         let manager =
@@ -23467,8 +23755,9 @@ impl RuntimeTraceApi {
                 next.insert(sprite, (key, signature));
                 continue;
             }
+            self.materialize_for_cpu_use(&base_key);
             let (Some(base), Some(mask)) = (
-                self.graph_images.get(&base_key),
+                self.graph_image_for_cpu(&base_key),
                 self.graph_bitmap_image(aux),
             ) else {
                 continue;
@@ -23485,7 +23774,7 @@ impl RuntimeTraceApi {
             };
             let mask_format = self.bitmap_formats.get(&aux).copied().unwrap_or(3);
             let (origin_x, origin_y) = (signature.0, signature.1);
-            let mut out = base.clone();
+            let mut out = base.into_owned();
             for py in 0..out.height as i32 {
                 for px in 0..out.width as i32 {
                     let (sx, sy) = (origin_x + px, origin_y + py);
@@ -27504,6 +27793,12 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
     }
 
     fn read_bitmap_pixel(&mut self, bitmap: i32, x: i32, y: i32) -> Option<[u8; 4]> {
+        if let Some((key, _)) = self.resource_image_region(bitmap) {
+            let key = key.to_owned();
+            if self.lazy_graph_images.contains_key(&key) {
+                self.materialize_for_cpu_use(&key);
+            }
+        }
         let image = self.graph_bitmap_pixels(bitmap)?;
         if x < 0 || y < 0 || x as u32 >= image.width || y as u32 >= image.height {
             return None;

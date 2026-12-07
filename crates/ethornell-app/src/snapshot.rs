@@ -343,7 +343,9 @@ pub(crate) fn compose_runtime_frame_with_diagnostics(
     // Auxiliary host controls are presentation UI, not part of the engine's
     // bitmap capture API. Keep them out of save/transition source captures.
     for item in api.native_control_draw_items() {
-        if let Some(image)=api.graph_images.get(&item.key) {composite_runtime_item(&mut framebuffer,image,&item);}
+        if let Some(image) = api.graph_image_for_cpu(&item.key) {
+            composite_runtime_item(&mut framebuffer, &image, &item);
+        }
     }
     if include_text {
         for (text,x,y,size) in api.user_modeless_dialog_text_lines() {
@@ -564,7 +566,7 @@ pub(crate) fn compose_graph_object(
             .and_then(|p| p.properties.get(&0x88)).is_some_and(|v| v.0 == 0)
         && let Some(resource_id) = surface.resource_id
         && let Some((key, region)) = api.resource_image_region(resource_id)
-        && let Some(source) = api.graph_images.get(key)
+        && let Some(source) = api.graph_image_for_cpu(key)
     {
         let viewport_x = surface.viewport_x.max(0.0);
         let viewport_y = surface.viewport_y.max(0.0);
@@ -578,7 +580,7 @@ pub(crate) fn compose_graph_object(
             .max(0.0);
         composite_nearest(
             &mut out,
-            source,
+            &source,
             0.0,
             0.0,
             draw_width,
@@ -706,16 +708,16 @@ fn capture_draw_item(
     let draw_key = api
         .message_control_layer_draw_key(layer_id, layer)
         .unwrap_or(layer.key.as_str());
-    let image = api.graph_images.get(draw_key)?;
+    let (image_width, image_height) = api.graph_image_dimensions(draw_key)?;
     if layer.width <= 0.0 || layer.height <= 0.0 {
         return None;
     }
-    let src_x = layer.src_x.clamp(0.0, image.width.saturating_sub(1) as f32);
+    let src_x = layer.src_x.clamp(0.0, image_width.saturating_sub(1) as f32);
     let src_y = layer
         .src_y
-        .clamp(0.0, image.height.saturating_sub(1) as f32);
-    let src_width = layer.width.min(image.width as f32 - src_x).max(0.0);
-    let src_height = layer.height.min(image.height as f32 - src_y).max(0.0);
+        .clamp(0.0, image_height.saturating_sub(1) as f32);
+    let src_width = layer.width.min(image_width as f32 - src_x).max(0.0);
+    let src_height = layer.height.min(image_height as f32 - src_y).max(0.0);
     let width = (src_width * layer.scale_x).abs();
     let height = (src_height * layer.scale_y).abs();
     let (world_x, world_y, world_z) = api.layer_world_transform(layer_id, layer);

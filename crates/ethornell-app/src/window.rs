@@ -1102,6 +1102,8 @@ impl WindowApp {
                 runtime.api.gpu_movie_enabled = std::env::var_os("ETHORNELL_MAC_CPU_MOVIE").is_none();
                 runtime.api.metal_scene_filters = renderer.supports_screen_filters()
                     && std::env::var_os("ETHORNELL_MAC_CPU_FILTERS").is_none();
+                runtime.api.metal_single_copy_images =
+                    std::env::var_os("ETHORNELL_MAC_KEEP_CPU_IMAGES").is_none();
             }
             #[cfg(target_os = "macos")]
             {

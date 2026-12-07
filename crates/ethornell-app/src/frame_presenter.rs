@@ -143,8 +143,9 @@ fn prepare_scene_frame(
         0,
         0,
     )?;
-    #[cfg(not(target_os = "macos"))]
-    api.materialize_active_draw_images();
+    if !api.uses_single_copy_images() {
+        api.materialize_active_draw_images();
+    }
     let mut items = api.graph_output_draw_items();
     items.extend(api.native_control_draw_items());
     #[cfg(all(target_os = "macos", not(feature = "console")))]
@@ -165,7 +166,7 @@ fn prepare_scene_frame(
             let up_to_date = textures
                 .get(key)
                 .is_some_and(|cached| cached.revision == api.graph_image_revision(key));
-            if !up_to_date {
+            if !up_to_date && !api.graph_images.contains_key(key) {
                 api.ensure_graph_image_materialized(key);
             }
         }
@@ -176,7 +177,12 @@ fn prepare_scene_frame(
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     let crossfades = used
         .iter()
-        .filter_map(|key| api.metal_crossfades.get(key.as_str()).cloned().map(|state| (key.clone(), state)))
+        .filter_map(|key| {
+            api.metal_crossfades
+                .get(key.as_str())
+                .cloned()
+                .map(|state| (key.clone(), state))
+        })
         .collect::<BTreeMap<_, _>>();
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     for fade in crossfades.values() {
@@ -278,7 +284,6 @@ fn prepare_scene_frame(
             && cached.revision == revision
         {
             cached.last_used_frame = frame_counter;
-            #[cfg(target_os = "macos")]
             api.release_uploaded_archive_image(key);
             continue;
         }
@@ -308,7 +313,6 @@ fn prepare_scene_frame(
                 );
             }
         }
-        #[cfg(target_os = "macos")]
         api.release_uploaded_archive_image(key);
     }
     #[cfg(all(target_os = "macos", not(feature = "console")))]

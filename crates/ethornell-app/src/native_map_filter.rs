@@ -650,6 +650,9 @@ impl RuntimeTraceApi {
             } else {
                 if index != last {
                     if let Some(frame) = owned_frame.as_mut() {
+                        if !cacheable {
+                            self.materialize_for_cpu_use(&item.key);
+                        }
                         if let Some(image) = self.graph_image_for_cpu(&item.key) {
                             snapshot::composite_runtime_item(frame, &image, &item);
                         }
