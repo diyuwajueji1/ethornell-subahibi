@@ -5,14 +5,15 @@ use std::io;
 pub(crate) struct Storage {
     pub source: PathBuf,
     pub user: PathBuf,
+    pub game_id: String,
 }
 
 impl Storage {
     pub fn for_game(manager: &ResourceManager, root: &Path) -> Result<Self> {
-        let (id, detected_from) = configured_game_id(manager);
+        let (detected_id, detected_from) = configured_game_id(manager);
         let id = if detected_from == "fallback" {
-            root.file_name().and_then(|name| name.to_str()).unwrap_or(&id)
-        } else { &id };
+            root.file_name().and_then(|name| name.to_str()).unwrap_or(&detected_id)
+        } else { &detected_id };
         let safe: String = id.chars().map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }
         }).collect();
@@ -20,14 +21,19 @@ impl Storage {
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home)
                 .join("Library/Application Support/Ethornell")))
             .ok_or_else(|| EthornellError::Other("macOS application support path is unavailable".into()))?;
-        Ok(Self { source: root.to_path_buf(), user: base.join(format!("game-{safe}")) })
+        Ok(Self {
+            source: root.to_path_buf(),
+            user: base.join(format!("game-{safe}")),
+            game_id: detected_id,
+        })
     }
 
     fn portable_marker(&self) -> PathBuf { self.user.join(".ethornell-portable") }
 
     pub fn portable(&self) -> io::Result<bool> {
-        if std::env::var_os("ETHORNELL_PORTABLE").is_some() {
-            return Ok(true);
+        let settings = app_settings::AppSettings::load(&self.source, &self.game_id);
+        if let Some(portable) = settings.portable {
+            return Ok(portable);
         }
         self.portable_marker().try_exists()
     }

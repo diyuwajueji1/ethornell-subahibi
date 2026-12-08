@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 mod animation;
 mod audio_runtime;
 mod auto_input;
+mod app_settings;
 mod bilingual;
 mod bitmap_blend;
 mod bitmap_kernels;
@@ -1271,6 +1272,7 @@ struct RuntimeTraceApi {
     /// When enabled (`ETHORNELL_NO_SPACE_SKIP=1`), holding Space does not activate
     /// the skip gate (`0x8000_0000`) or repeat-advance — holding behaves like a tap.
     no_space_skip: bool,
+    edge_to_edge: bool,
     /// When enabled (`ETHORNELL_RETINA_WINDOW_TEXT=1`), Graph92:9C text composited
     /// onto a window via Graph92:89 (e.g. Subahibi speaker names) is rendered via
     /// the Retina 2x GPU DrawText pipeline instead of blurry 1x CPU pixels.
@@ -1812,6 +1814,7 @@ impl RuntimeTraceApi {
             message_pages: BTreeMap::new(),
             dialogue_font_scale: 1.0,
             no_space_skip: false,
+            edge_to_edge: cfg!(target_os = "macos"),
             retina_window_text: false,
             ruby_color_override: None,
             bilingual_mode: bilingual::BilingualMode::Original,
@@ -10946,14 +10949,12 @@ impl RuntimeEngine {
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
         encoding.configure_vm(&mut vm);
-        let subahibi_volume_curve = cfg!(target_os = "macos")
-            && std::env::var("ETHORNELL_SUBAHIBI_VOLUME_CURVE").as_deref() == Ok("1");
-        if subahibi_volume_curve {
+        let (game_id, _) = configured_game_id(&manager);
+        let settings = app_settings::AppSettings::load(&native_root, &game_id);
+        if settings.subahibi_volume_curve {
             vm.enable_subahibi_volume_curve();
         }
-        if cfg!(target_os = "macos")
-            && std::env::var("ETHORNELL_SUBAHIBI_CONFIG_FIX").as_deref() == Ok("1")
-        {
+        if settings.subahibi_config_fix {
             vm.enable_subahibi_config_fix();
         }
         vm.start(&program);
@@ -10962,26 +10963,21 @@ impl RuntimeEngine {
             api: {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, native_root);
                 api.configure_native_sound_channels(profile.se_channels);
-                api.subahibi_volume_curve = subahibi_volume_curve;
+                api.subahibi_volume_curve = settings.subahibi_volume_curve;
                 api.bp_profile=profile.abi;
                 api.modern_gradient_blur = profile.modern_gradient_blur;
                 if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.native_dialog_presentation = native_dialog_presentation;
-                if cfg!(target_os = "macos") {
-                    api.dialogue_font_scale = std::env::var("ETHORNELL_DIALOGUE_SCALE")
-                        .ok()
-                        .and_then(|value| value.parse().ok())
-                        .filter(|scale| (0.75..=1.0).contains(scale))
-                        .unwrap_or(1.0);
-                    api.no_space_skip =
-                        std::env::var("ETHORNELL_NO_SPACE_SKIP").as_deref() == Ok("1");
-                    api.retina_window_text =
-                        std::env::var("ETHORNELL_RETINA_WINDOW_TEXT").as_deref() == Ok("1");
-                }
-                api.ruby_color_override = bilingual::ruby_color_override_from_env();
-                if let Some(dict) = bilingual::BilingualDictionary::load_from_env() {
+                api.dialogue_font_scale = settings.dialogue_scale;
+                api.edge_to_edge = settings.edge_to_edge;
+                api.no_space_skip = settings.no_space_skip;
+                api.retina_window_text = settings.retina_window_text;
+                api.ruby_color_override = settings.ruby_color_override;
+                if let Some(dict_path) = settings.bilingual_dict_path.as_deref()
+                    && let Some(dict) = bilingual::BilingualDictionary::load_from_path(dict_path)
+                {
                     api.bilingual_dict = Some(Arc::new(dict));
-                    api.bilingual_mode = bilingual::BilingualMode::from_env();
+                    api.bilingual_mode = settings.bilingual_mode;
                 }
                 api
             },

@@ -13,14 +13,10 @@ pub(crate) enum BilingualMode {
 }
 
 impl BilingualMode {
-    pub(crate) fn from_env() -> Self {
-        match std::env::var("ETHORNELL_BILINGUAL_MODE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("jp" | "japanese" | "ruby") => Self::JapaneseRuby,
-            Some("original" | "cn" | "off") => Self::Original,
+    pub(crate) fn parse_label(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "jp" | "japanese" | "ruby" => Self::JapaneseRuby,
+            "original" | "cn" | "off" => Self::Original,
             _ => Self::Bilingual,
         }
     }
@@ -64,13 +60,12 @@ pub(crate) struct BilingualDictionary {
 }
 
 impl BilingualDictionary {
-    pub(crate) fn load_from_env() -> Option<Self> {
-        let path = std::env::var_os("ETHORNELL_BILINGUAL_DICT")?;
-        match std::fs::read_to_string(&path) {
+    pub(crate) fn load_from_path(path: &std::path::Path) -> Option<Self> {
+        match std::fs::read_to_string(path) {
             Ok(content) => {
                 let dict = Self::parse_tsv(&content);
                 tracing::info!(
-                    path = %std::path::Path::new(&path).display(),
+                    path = %path.display(),
                     lines = dict.lines.len(),
                     scoped = dict.scoped.len(),
                     speakers = dict.speakers.len(),
@@ -80,7 +75,7 @@ impl BilingualDictionary {
                 Some(dict)
             }
             Err(error) => {
-                tracing::warn!(?path, %error, "failed to load ETHORNELL_BILINGUAL_DICT");
+                tracing::warn!(path = %path.display(), %error, "failed to load bilingual dictionary");
                 None
             }
         }
@@ -427,6 +422,292 @@ pub(crate) fn wrap_subtitle_text(text: &str, max_width: f32, font_size: f32) -> 
         line_width += w;
     }
     (out, lines)
+}
+
+/// Unified text overlay run consumed identically by the Metal GPU presenter
+/// (`frame_presenter.rs`) and the CPU snapshot compositor (`snapshot.rs`).
+/// Keeping all coordinate/wrapping/halo math in this single place guarantees
+/// GPU and CPU rendering can never diverge.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayTextRun {
+    pub(crate) text: String,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) size: f32,
+    pub(crate) line_height: Option<f32>,
+    pub(crate) color: [f32; 4],
+    pub(crate) glow: Option<TextGlow>,
+    pub(crate) clip: Option<crate::graph::RuntimeClipRect>,
+    pub(crate) surface_z: i32,
+}
+
+/// Compute the secondary Chinese subtitle run for an active message surface in
+/// `BilingualMode::Bilingual` (in logical game coordinates).
+pub(crate) fn build_bilingual_subtitle_run(
+    api: &crate::RuntimeTraceApi,
+    node: &crate::text::RuntimeTextNode,
+    parent: (f32, f32, f32),
+    layout: crate::text::RuntimeFormattedTextLayout,
+    text_color: [f32; 4],
+) -> Option<OverlayTextRun> {
+    if api.bilingual_mode != BilingualMode::Bilingual {
+        return None;
+    }
+    let surface_id = node.target_surface?;
+    let page = api.message_pages.get(&surface_id)?;
+    let cn = page.active_cn_subtitle.as_deref().filter(|s| !s.is_empty())?;
+    let surface = api.graph_surfaces.get(&surface_id)?;
+
+    let box_width = (surface.valid_right - surface.valid_left + 1).max(320) as f32;
+    let box_height = (surface.valid_bottom - surface.valid_top + 1).max(80) as f32;
+    let (cn_color, cn_glow) = resolve_cn_subtitle_style(text_color);
+    let size = node.size.max(12.0);
+    let y = parent.1 + node.y + layout.body_y_offset;
+
+    if box_height <= 350.0 {
+        // ADV message box: place Chinese cleanly beneath the Japanese lines.
+        // Use the full wrapped page line count so CN stays steady during reveal.
+        let jp_lines = page
+            .wrapped_line_count
+            .max(node.text.split('\n').count())
+            .max(1) as f32;
+        let jp_bottom = y + (jp_lines - 1.0) * layout.line_height + size;
+        let box_bottom = parent.1 + surface.valid_bottom as f32 + 1.0;
+        let mut cn_size = (size * 0.76).clamp(18.0, 22.0);
+        let mut cn_line_height = (cn_size * 1.24).round();
+        let mut gap = if jp_lines <= 1.0 { 12.0 } else { 8.0 };
+        let (mut wrapped_cn, mut cn_lines) = wrap_subtitle_text(cn, box_width, cn_size);
+        if jp_bottom + gap + cn_lines as f32 * cn_line_height > box_bottom + 4.0 {
+            cn_size = 19.0;
+            cn_line_height = 23.0;
+            gap = 5.0;
+            let res = wrap_subtitle_text(cn, box_width, cn_size);
+            wrapped_cn = res.0;
+            cn_lines = res.1;
+        }
+        let cn_y = (jp_bottom + gap)
+            .min((box_bottom + 4.0 - cn_lines as f32 * cn_line_height).max(jp_bottom + 2.0));
+        Some(OverlayTextRun {
+            text: wrapped_cn,
+            x: parent.0 + surface.valid_left as f32,
+            y: cn_y,
+            size: cn_size,
+            line_height: Some(cn_line_height),
+            color: cn_color,
+            glow: Some(cn_glow),
+            clip: None,
+            surface_z: node.z,
+        })
+    } else {
+        // Full-screen NVL narration: keep the poetic JP page clean and
+        // pin the active line's Chinese translation in a calm footer band.
+        let cn_size = 21.5;
+        let cn_line_height = 27.0;
+        let (wrapped_cn, cn_lines) = wrap_subtitle_text(cn, 920.0, cn_size);
+        let cn_y = (896.0 - cn_lines as f32 * cn_line_height).max(800.0);
+        Some(OverlayTextRun {
+            text: wrapped_cn,
+            x: 180.0,
+            y: cn_y,
+            size: cn_size,
+            line_height: Some(cn_line_height),
+            color: cn_color,
+            glow: Some(cn_glow),
+            clip: None,
+            surface_z: node.z,
+        })
+    }
+}
+
+/// Collect all Retina window-text overlays (`Graph92:9C` -> `Graph92:89`, e.g.
+/// speaker names plus optional speaker furigana) in logical game coordinates.
+pub(crate) fn collect_window_text_overlay_runs(
+    api: &crate::RuntimeTraceApi,
+    maximum_priority: Option<i32>,
+) -> Vec<OverlayTextRun> {
+    let mut out = Vec::new();
+    for (&window_id, overlays) in &api.window_text_overlays {
+        if !api.graph_object_is_drawable(window_id) {
+            continue;
+        }
+        let Some(surface) = api.graph_surfaces.get(&window_id) else {
+            continue;
+        };
+        if maximum_priority.is_some_and(|maximum| surface.z > maximum) {
+            continue;
+        }
+        let (wx, wy) = api.surface_world_position(window_id);
+        let opacity = api.surface_display_opacity(window_id);
+        if opacity <= 0.001 {
+            continue;
+        }
+        let clip = api.surface_chain_clip(window_id);
+        for ov in overlays {
+            let color = [ov.color[0], ov.color[1], ov.color[2], ov.color[3] * opacity];
+            let glow = ov.shadow.filter(|s| s.mode == 2).map(|effect| TextGlow {
+                radius_x: effect.dx.max(0) as u32,
+                radius_y: effect.dy.max(0) as u32,
+                rgb: [
+                    (effect.rgb >> 16) as u8,
+                    (effect.rgb >> 8) as u8,
+                    effect.rgb as u8,
+                ],
+                concentration: effect.concentration.max(0) as u32,
+            });
+            let draw_x = wx + ov.x;
+            let draw_y = wy + ov.y + ((38.0 - ov.size) * 0.35).max(0.0);
+            out.push(OverlayTextRun {
+                text: ov.text.clone(),
+                x: draw_x,
+                y: draw_y,
+                size: ov.size,
+                line_height: None,
+                color,
+                glow,
+                clip,
+                surface_z: surface.z,
+            });
+            if api.bilingual_mode != BilingualMode::Original
+                && let Some(spans) = api
+                    .bilingual_dict
+                    .as_ref()
+                    .and_then(|dict| dict.lookup_speaker(&ov.text))
+            {
+                let ruby_size = (ov.size * 0.40).clamp(11.5, 13.5);
+                let ruby_color = resolve_ruby_color(color, api.ruby_color_override);
+                let ruby_glow = resolve_ruby_glow(color, TextNodeShadow::Message(ov.shadow));
+                let mut runs: Vec<(String, f32, f32, f32)> = spans
+                    .iter()
+                    .map(|span| {
+                        let start_w = span.start_char as f32 * ov.size;
+                        let body_w = (span.end_char - span.start_char) as f32 * ov.size;
+                        let reading_w = span.reading.chars().count() as f32 * ruby_size;
+                        let rx = draw_x + start_w + (body_w - reading_w) * 0.5;
+                        let ry = draw_y - ruby_size - 1.0;
+                        (span.reading.clone(), rx, ry, ruby_size)
+                    })
+                    .collect();
+                deoverlap_ruby_runs(&mut runs);
+                for (ruby, rx, ry, rsize) in runs {
+                    out.push(OverlayTextRun {
+                        text: ruby,
+                        x: rx,
+                        y: ry,
+                        size: rsize,
+                        line_height: None,
+                        color: ruby_color,
+                        glow: ruby_glow,
+                        clip,
+                        surface_z: surface.z,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collect bilingual furigana + translation overlays for active untranslated
+/// choice banner images in logical game coordinates.
+pub(crate) fn collect_choice_banner_overlay_runs(
+    api: &crate::RuntimeTraceApi,
+    maximum_priority: Option<i32>,
+) -> Vec<OverlayTextRun> {
+    if api.bilingual_mode == BilingualMode::Original {
+        return Vec::new();
+    }
+    let Some(dict) = api.bilingual_dict.as_ref() else {
+        return Vec::new();
+    };
+    let dark_halo = TextGlow {
+        radius_x: 1,
+        radius_y: 1,
+        rgb: [10, 14, 24],
+        concentration: 245,
+    };
+    let mut out = Vec::new();
+    for (&object, input) in &api.graph_input_objects {
+        if !input.is_running() || !api.graph_object_is_drawable(input.layer) {
+            continue;
+        }
+        let Some(surface) = api.graph_surfaces.get(&input.layer) else {
+            continue;
+        };
+        if maximum_priority.is_some_and(|maximum| surface.z > maximum) {
+            continue;
+        }
+        let opacity = api.surface_display_opacity(input.layer);
+        if opacity <= 0.05 {
+            continue;
+        }
+        let (wx, wy) = api.surface_world_position(input.layer);
+        for region in &input.descriptor.regions {
+            let Some(src_name) = api.bitmap_source_names.get(&region.normal_resource) else {
+                continue;
+            };
+            let Some(choice) = dict.lookup_choice(src_name) else {
+                continue;
+            };
+            let (ix, iy) = api
+                .graph_layers
+                .iter()
+                .find_map(|(&id, layer)| {
+                    (layer.hit_id == region.ordinal
+                        && api.surface_controls.contains_layer_for_owner(
+                            crate::SurfaceControlOwner::InputObject(object),
+                            id,
+                        ))
+                    .then(|| {
+                        let (lx, ly, _) = api.layer_world_transform(id, layer);
+                        (lx, ly)
+                    })
+                })
+                .unwrap_or((wx + region.x as f32, wy + region.y as f32));
+            let text_x = ix + 112.0;
+            let ruby_size = 12.5;
+            let ruby_color = [156.0 / 255.0, 210.0 / 255.0, 255.0 / 255.0, opacity];
+            let mut runs: Vec<(String, f32, f32, f32)> = choice
+                .ruby_spans
+                .iter()
+                .map(|span| {
+                    let start_w = span.start_char as f32 * 32.0;
+                    let body_w = (span.end_char - span.start_char) as f32 * 32.0;
+                    let reading_w = span.reading.chars().count() as f32 * ruby_size;
+                    let rx = text_x + start_w + (body_w - reading_w) * 0.5;
+                    let ry = iy - 7.0;
+                    (span.reading.clone(), rx, ry, ruby_size)
+                })
+                .collect();
+            deoverlap_ruby_runs(&mut runs);
+            for (ruby, rx, ry, rsize) in runs {
+                out.push(OverlayTextRun {
+                    text: ruby,
+                    x: rx,
+                    y: ry,
+                    size: rsize,
+                    line_height: None,
+                    color: ruby_color,
+                    glow: Some(dark_halo),
+                    clip: None,
+                    surface_z: surface.z,
+                });
+            }
+            if api.bilingual_mode == BilingualMode::Bilingual && !choice.cn.is_empty() {
+                out.push(OverlayTextRun {
+                    text: choice.cn.clone(),
+                    x: text_x,
+                    y: iy + 63.0,
+                    size: 21.0,
+                    line_height: None,
+                    color: [248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, opacity * 0.96],
+                    glow: Some(dark_halo),
+                    clip: None,
+                    surface_z: surface.z,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

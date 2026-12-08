@@ -15,10 +15,13 @@ A dedicated macOS (Apple Silicon / Metal) build of **ethornell-rs** tuned specif
   - Automatic furigana de-overlapping and steady CN subtitle placement during typewriter reveal.
   - Optional furigana + translation overlays for untranslated choice banner images.
 - **Retina Speaker Name Box**: Routes `Graph92:9C` → `Graph92:89` speaker name text through the same 2x Retina GPU text pipeline, dialogue scale (`ETHORNELL_DIALOGUE_SCALE`), glow, and speaker furigana as the dialogue body.
+- **Zero-Config Subahibi Game Profile + Structured `config.toml`**:
+  - Engine auto-detects `Subarashikihibi*` from `system.arc:ipl._bp` and enables Subahibi-specific fixes (config screen fix, calibrated volume curve, `0.85x` dialogue scale, Space-hold no-skip, portable saves) and macOS defaults (Retina speaker box, edge-to-edge presentation, auto-discovery of `subahibi_bilingual.tsv`) **automatically with zero environment variables required**.
+  - Optional user preferences live cleanly in `<game_dir>/config.toml` (`[display]`, `[input]`, `[storage]`, `[bilingual]`) — no editing `Info.plist` or re-signing the `.app` just to tweak font scale or furigana color.
 - **Subahibi Gameplay & macOS Polish**:
-  - `ETHORNELL_NO_SPACE_SKIP=1`: Holding Space behaves identically to a single press instead of triggering fast-forward (`Ctrl` still fast-forwards).
+  - Holding Space behaves identically to a single press instead of triggering fast-forward (`Ctrl` still fast-forwards); configurable via `[input] no_space_skip` in `config.toml`.
   - Keyboard choice navigation fix when initial focus group is `-1`.
-  - Subahibi config menu fix (`ETHORNELL_SUBAHIBI_CONFIG_FIX=1`), volume curve calibration (`ETHORNELL_SUBAHIBI_VOLUME_CURVE=1`), and edge-to-edge fullscreen (`ETHORNELL_MAC_EDGE_TO_EDGE=1`).
+  - Subahibi config menu fix, perceptual volume curve calibration, and edge-to-edge macOS presentation built into the game profile.
 
 ---
 
@@ -60,16 +63,9 @@ Follow these exact requirements without modifying any original .arc files or exi
 5. Optional Bilingual JP+Furigana Dictionary:
    If JP_BACKUP_DIR is provided, run `tools/build_bilingual_dict.py` with `uv run --with fugashi --with unidic-lite --with pykakasi` to generate `subahibi_bilingual.tsv` and place it inside the app bundle's `Contents/Resources/`.
 6. Build `/Applications/Subahibi.app`:
-   - Place the compiled binary at `Contents/MacOS/ethornell-macos` and a tiny Mach-O or launcher executable at `Contents/MacOS/Subahibi` that sets `ETHORNELL_FONT` and execs `ethornell-macos --text-encoding cp932 "$GAME_DIR"`.
-   - Configure `Contents/Info.plist` with `CFBundleIdentifier` (e.g. `local.subahibi.ethornell`), `NSHighResolutionCapable=true`, and `LSEnvironment`:
-       ETHORNELL_PORTABLE=1
-       ETHORNELL_MAC_EDGE_TO_EDGE=1
-       ETHORNELL_DIALOGUE_SCALE=0.85
-       ETHORNELL_RETINA_WINDOW_TEXT=1
-       ETHORNELL_NO_SPACE_SKIP=1
-       ETHORNELL_SUBAHIBI_CONFIG_FIX=1
-       ETHORNELL_SUBAHIBI_VOLUME_CURVE=1
-     (plus `ETHORNELL_BILINGUAL_DICT` and `ETHORNELL_BILINGUAL_MODE=bilingual` if generated).
+   - Place the compiled binary at `Contents/MacOS/ethornell-macos` and a tiny Mach-O launcher executable at `Contents/MacOS/Subahibi` that execs `ethornell-macos --text-encoding cp932 "$GAME_DIR"` (if a custom font is needed, set `ETHORNELL_FONT` or place the `.ttf` directly in `$GAME_DIR`).
+   - Place `subahibi_bilingual.tsv` (if generated) in `Contents/Resources/subahibi_bilingual.tsv` (or `$GAME_DIR/subahibi_bilingual.tsv`) — the engine auto-discovers it with zero env vars.
+   - Keep `Contents/Info.plist` minimal (`CFBundleIdentifier`, `CFBundleExecutable`, `NSHighResolutionCapable=true`) — do NOT pile `ETHORNELL_*` env vars into `LSEnvironment`; Subahibi defaults are built into the engine profile and user overrides belong in `$GAME_DIR/config.toml`.
    - Ad-hoc codesign INSIDE-OUT (do NOT pass `--deep` on the outer `.app`, so macOS LaunchServices and audio tools like SoundSource identify the app properly):
        codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/ethornell-macos"
        codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/Subahibi"
@@ -161,12 +157,7 @@ uv run --with fugashi --with unidic-lite --with pykakasi \
     --out ./subahibi_bilingual.tsv
 ```
 
-Then set:
-
-```sh
-export ETHORNELL_BILINGUAL_DICT="/path/to/subahibi_bilingual.tsv"
-export ETHORNELL_BILINGUAL_MODE=bilingual
-```
+Then place `subahibi_bilingual.tsv` directly in your game folder (or inside `Subahibi.app/Contents/Resources/`) — the engine auto-discovers it automatically with no extra configuration.
 
 If you are playing an **unpatched Japanese edition** (such as Japanese Full Voice HD or Japanese 15th Anniversary) and want full-kanji furigana without a Chinese subtitle, pass `--jp-only`:
 
@@ -176,26 +167,18 @@ uv run --with fugashi --with unidic-lite --with pykakasi \
     --jp-game "/path/to/Subahibi_JP" \
     --jp-only \
     --ethornell ./target/release/ethornell \
-    --out ./subahibi_furigana.tsv
+    --out "$GAME_DIR/subahibi_bilingual.tsv"
 ```
 
-Then launch with `ETHORNELL_BILINGUAL_DICT=./subahibi_furigana.tsv ETHORNELL_BILINGUAL_MODE=jp`.
+And set `mode = "jp"` under `[bilingual]` in `$GAME_DIR/config.toml` (or press `Cmd+L` in-game).
 
 You can also pass `--glossary custom_names.json` for character-specific readings and `--choices-tsv choices.tsv` for untranslated choice banner overlays (see header docstring in [`tools/build_bilingual_dict.py`](./tools/build_bilingual_dict.py)).
 
 ### 6. Run from Terminal or Package as a macOS `.app`
 
-**Quick CLI launch**:
+**Quick CLI launch** (zero env vars required when font & `subahibi_bilingual.tsv` sit in `$GAME_DIR`):
 
 ```sh
-ETHORNELL_PORTABLE=1 \
-ETHORNELL_MAC_EDGE_TO_EDGE=1 \
-ETHORNELL_DIALOGUE_SCALE=0.85 \
-ETHORNELL_RETINA_WINDOW_TEXT=1 \
-ETHORNELL_NO_SPACE_SKIP=1 \
-ETHORNELL_SUBAHIBI_CONFIG_FIX=1 \
-ETHORNELL_SUBAHIBI_VOLUME_CURVE=1 \
-ETHORNELL_FONT="/path/to/YourCJKFont.ttf" \
 ./target/release/ethornell --text-encoding cp932 "/path/to/your/Subahibi"
 ```
 
@@ -203,7 +186,7 @@ ETHORNELL_FONT="/path/to/YourCJKFont.ttf" \
 
 When packaging as `/Applications/Subahibi.app`:
 1. Put `ethornell` at `Contents/MacOS/ethornell-macos` and a small compiled C launcher at `Contents/MacOS/Subahibi` that `execv`s `ethornell-macos` with `--text-encoding cp932` and your game directory (using a native Mach-O launcher rather than a shell script ensures macOS privacy/audio routing tools like SoundSource identify the bundle correctly).
-2. Put all `ETHORNELL_*` settings under `LSEnvironment` in `Contents/Info.plist`.
+2. Put `subahibi_bilingual.tsv` (optional) in `Contents/Resources/subahibi_bilingual.tsv`. Keep `Contents/Info.plist` clean without `LSEnvironment` bloat — customize any preferences in `<GAME_DIR>/config.toml`.
 3. Sign **inside-out** with a consistent `--identifier` and **do not** use `--deep` on the outer `.app`:
 
 ```sh
@@ -216,26 +199,37 @@ codesign --verify --deep --strict "/Applications/Subahibi.app"
 
 ---
 
-## Environment Variables & Shortcuts
+## Configuration (`config.toml`) & Shortcuts
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `ETHORNELL_FONT` | system fallback | Path to `.ttf`/`.otf` font for GPU text rendering |
-| `ETHORNELL_DIALOGUE_SCALE` | `1.0` | Dialogue & speaker text scale factor (recommended `0.85` for Subahibi) |
-| `ETHORNELL_RETINA_WINDOW_TEXT` | `0` | Render `Graph92:9C` → `Graph92:89` window text (speaker names) via 2x Retina GPU pipeline |
-| `ETHORNELL_NO_SPACE_SKIP` | `0` | Disable Space-hold fast-forward & key-repeat (tap Space advances, hold `Ctrl` skips) |
-| `ETHORNELL_BILINGUAL_DICT` | unset | Path to generated `subahibi_bilingual.tsv` dictionary |
-| `ETHORNELL_BILINGUAL_MODE` | `bilingual` | Initial mode: `bilingual`, `jp`, or `original` |
-| `ETHORNELL_RUBY_COLOR` | auto-adaptive | Optional `#RRGGBB` override for furigana color |
-| `ETHORNELL_MAC_EDGE_TO_EDGE` | `0` | Borderless / edge-to-edge macOS presentation |
-| `ETHORNELL_PORTABLE` | `0` | Keep `UserData` and `BGI.gdb` inside the game directory |
-| `ETHORNELL_SUBAHIBI_CONFIG_FIX` | `0` | Subahibi config screen compatibility fix |
-| `ETHORNELL_SUBAHIBI_VOLUME_CURVE` | `0` | Calibrated perceptual audio volume curve for Subahibi |
+All Subahibi defaults work out of the box without creating a `config.toml`. To customize any setting without touching `Info.plist` or re-signing the app, create `<GAME_DIR>/config.toml`:
+
+```toml
+[game]
+nls = "cp932"               # legacy BCS encoding (UTF-8 BOM strings auto-detected)
+
+[display]
+dialogue_scale = 0.85       # 0.75..=1.0 (default 0.85 for Subahibi)
+edge_to_edge = true         # borderless macOS presentation (default true on macOS)
+retina_window_text = true   # 2x Retina GPU speaker name box (default true on macOS)
+
+[input]
+no_space_skip = true        # hold Space = single tap; Ctrl fast-forwards (default true for Subahibi)
+
+[storage]
+portable = true             # keep UserData & BGI.gdb in game dir (default true for Subahibi)
+
+[bilingual]
+# dict = "subahibi_bilingual.tsv"  # optional; auto-discovered from game dir or .app/Contents/Resources/
+mode = "bilingual"          # "bilingual" | "jp" | "original"
+ruby_color = "auto"         # "auto" (adaptive sky blue) or "#RRGGBB"
+```
+
+> CLI/testing note: `ETHORNELL_*` environment variables (`ETHORNELL_FONT`, `ETHORNELL_BILINGUAL_DICT`, `ETHORNELL_BILINGUAL_MODE`, `ETHORNELL_RUBY_COLOR`, `ETHORNELL_DIALOGUE_SCALE`, etc.) still work as one-off CLI overrides when scripting or debugging, but are never needed for normal deployment.
 
 **macOS Shortcuts**:
 - `Cmd+L`: Live-cycle bilingual mode on the current line (`Bilingual + Furigana` → `JP + Furigana` → `Original`).
 - `Ctrl` (hold): Fast-forward text.
-- `Space` / `Return` / Click: Advance text (with `ETHORNELL_NO_SPACE_SKIP=1`, holding Space acts like a single tap).
+- `Space` / `Return` / Click: Advance text (with `no_space_skip = true`, holding Space acts like a single tap).
 
 ---
 

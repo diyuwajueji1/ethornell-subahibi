@@ -1103,7 +1103,10 @@ impl WindowApp {
             .map_err(|err| EthornellError::Other(format!("window init failed: {err}")))?
             .into();
         let edge_to_edge = cfg!(target_os = "macos")
-            && std::env::var("ETHORNELL_MAC_EDGE_TO_EDGE").as_deref() == Ok("1");
+            && self
+                .runtime
+                .as_ref()
+                .map_or(true, |runtime| runtime.api.edge_to_edge);
         #[cfg(target_os = "macos")]
         if edge_to_edge {
             window.set_borderless_game(true);
