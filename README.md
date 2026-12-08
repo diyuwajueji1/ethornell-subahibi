@@ -26,8 +26,11 @@ A dedicated macOS (Apple Silicon / Metal) build of **ethornell-rs** tuned specif
 
 | Edition | Status | Notes |
 | --- | --- | --- |
-| **素晴らしき日々 15th Anniversary Edition** (JP & UTF-8 BOM TC Patch) | Verified | Full ADV/NVL, Metal filters, AVFoundation movies, bilingual furigana overlay, saves |
-| **素晴らしき日々 Full Voice HD (2018)** | Testing in progress | Compatibility test & follow-up notes being verified right after initial open-source publish |
+| **素晴らしき日々 15th Anniversary Edition** (JP & UTF-8 BOM TC Patch) | Verified | Full ADV/NVL, Metal filters, AVFoundation movies (`op`, `carsed`, `fsmile`, `hill`, `ed_air`), bilingual furigana overlay, saves |
+| **素晴らしき日々 Full Voice HD (2018)** | Verified | Title, CONFIG (`ETHORNELL_SUBAHIBI_CONFIG_FIX=1`), LOAD, ADV/NVL, Retina speaker box, and identical 5 `.mpg` movies verified. Note: legacy Win32 hook-based CN patches (e.g. `BGI_patch.exe` + `fcxzzd.arc`) are Windows-only DLL/EXE hooks and are ignored; the engine runs the underlying Japanese `data01*.arc` cleanly (and supports `--jp-only` full-kanji furigana generation). |
+
+> **Save Compatibility Note (HD → 15th)**:
+> Global progress (`BGI.gdb`, `BURIKO GDB 3.00` — unlocked CG/BGM/EXTRA gallery, `Knockin' on heaven's door`, and seen-text flags) shares the same format between Full Voice HD and 15th Anniversary and can be merged safely. Individual mid-scene `.sud` save slots are **not** cross-compatible between Full Voice HD (BGI 1.6x `scrmain._bp`) and 15th Anniversary (BGI 2.x compact `scrmain._bp`), especially if saved under Windows font-remapped hook patches.
 
 ---
 
@@ -164,6 +167,19 @@ Then set:
 export ETHORNELL_BILINGUAL_DICT="/path/to/subahibi_bilingual.tsv"
 export ETHORNELL_BILINGUAL_MODE=bilingual
 ```
+
+If you are playing an **unpatched Japanese edition** (such as Japanese Full Voice HD or Japanese 15th Anniversary) and want full-kanji furigana without a Chinese subtitle, pass `--jp-only`:
+
+```sh
+uv run --with fugashi --with unidic-lite --with pykakasi \
+  python3 tools/build_bilingual_dict.py \
+    --jp-game "/path/to/Subahibi_JP" \
+    --jp-only \
+    --ethornell ./target/release/ethornell \
+    --out ./subahibi_furigana.tsv
+```
+
+Then launch with `ETHORNELL_BILINGUAL_DICT=./subahibi_furigana.tsv ETHORNELL_BILINGUAL_MODE=jp`.
 
 You can also pass `--glossary custom_names.json` for character-specific readings and `--choices-tsv choices.tsv` for untranslated choice banner overlays (see header docstring in [`tools/build_bilingual_dict.py`](./tools/build_bilingual_dict.py)).
 

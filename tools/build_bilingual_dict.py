@@ -260,7 +260,8 @@ def disasm_strings(ethornell_bin: str, path: str, encoding: str) -> dict[int, st
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build JP-primary bilingual + full-kanji furigana TSV.")
     ap.add_argument("--jp-game", required=True, help="Path to Japanese original game directory")
-    ap.add_argument("--cn-game", required=True, help="Path to Chinese-patched game directory")
+    ap.add_argument("--cn-game", help="Path to Chinese-patched game directory (omit with --jp-only)")
+    ap.add_argument("--jp-only", action="store_true", help="Generate full-kanji furigana TSV for a pure Japanese game")
     ap.add_argument("--ethornell", required=True, help="Path to built ethornell CLI binary")
     ap.add_argument("--out", required=True, help="Output TSV path")
     ap.add_argument("--jp-encoding", default="sjis", help="BCS encoding of JP scripts (default: sjis)")
@@ -268,6 +269,8 @@ def main() -> None:
     ap.add_argument("--glossary", help="Optional custom glossary JSON file")
     ap.add_argument("--choices-tsv", help="Optional choice banner TSV (resource<TAB>jp<TAB>cn)")
     args = ap.parse_args()
+    if not args.jp_only and not args.cn_game:
+        ap.error("--cn-game is required unless --jp-only is set")
 
     glossary = dict(DEFAULT_GLOSSARY)
     if args.glossary:
@@ -282,20 +285,26 @@ def main() -> None:
         cn_root = os.path.join(tmp, "cn")
         print("Extracting data01*.arc scenario archives...")
         extract_scenario_arcs(args.ethornell, args.jp_game, jp_root)
-        extract_scenario_arcs(args.ethornell, args.cn_game, cn_root)
+        if not args.jp_only:
+            extract_scenario_arcs(args.ethornell, args.cn_game, cn_root)
 
-        script_pairs: list[tuple[str, str, str]] = []
+        script_pairs: list[tuple[str, str, str | None]] = []
         for arc_dir in sorted(glob.glob(os.path.join(jp_root, "data01*.arc"))):
             arc_name = os.path.basename(arc_dir)
             for jp_path in sorted(glob.glob(os.path.join(arc_dir, "*"))):
                 script = os.path.basename(jp_path)
-                cn_path = os.path.join(cn_root, arc_name, script)
-                if os.path.isfile(cn_path):
-                    script_pairs.append((script.lower(), jp_path, cn_path))
+                if args.jp_only:
+                    script_pairs.append((script.lower(), jp_path, None))
+                else:
+                    cn_path = os.path.join(cn_root, arc_name, script)
+                    if os.path.isfile(cn_path):
+                        script_pairs.append((script.lower(), jp_path, cn_path))
 
-        def align_one(item: tuple[str, str, str]) -> tuple[str, list[tuple[str, str]]]:
+        def align_one(item: tuple[str, str, str | None]) -> tuple[str, list[tuple[str, str]]]:
             sk, jp_p, cn_p = item
             jmap = disasm_strings(args.ethornell, jp_p, args.jp_encoding)
+            if cn_p is None:
+                return sk, [(s1, s1) for s1 in jmap.values()]
             cmap = disasm_strings(args.ethornell, cn_p, args.cn_encoding)
             return sk, [(s1, cmap[a]) for a, s1 in jmap.items() if a in cmap]
 
