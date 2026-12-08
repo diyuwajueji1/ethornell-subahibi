@@ -247,14 +247,28 @@ impl TextRuntime {
             || self.timeline_events.iter().any(|event| !event.fired)
     }
 
+    /// Normalized typewriter progress (`0.0..=1.0`) for the currently typing
+    /// message segment. Returns `1.0` once reveal is complete.
+    pub(crate) fn reveal_fraction(&self) -> f32 {
+        if self.reveal_boundaries.is_empty()
+            || self.revealed_glyphs >= self.reveal_boundaries.len()
+        {
+            1.0
+        } else {
+            (self.revealed_glyphs as f32 / self.reveal_boundaries.len() as f32).clamp(0.0, 1.0)
+        }
+    }
+
     pub(crate) fn has_current_message(&self) -> bool {
         self.target_node.is_some() && !self.full_text.is_empty()
     }
 
+    /// Include every ruby span whose first kanji has been revealed so multi-kanji
+    /// compounds animate their furigana progressively instead of popping in late.
     pub(crate) fn visible_ruby_spans(&self) -> Vec<RuntimeRubySpan> {
         self.ruby_spans
             .iter()
-            .filter(|span| span.end_char <= self.visible_chars)
+            .filter(|span| span.start_char < self.visible_chars)
             .cloned()
             .collect()
     }

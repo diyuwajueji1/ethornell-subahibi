@@ -1484,9 +1484,10 @@ impl RuntimeTraceApi {
             return vec![Cow::Borrowed(node)];
         };
         let layout = self.formatted_text_layout(node);
+        let rows: Vec<&str> = node.text.split('\n').collect();
+        let last_row = rows.len().saturating_sub(1);
         let mut start = 0;
-        node.text
-            .split('\n')
+        rows.into_iter()
             .enumerate()
             .map(|(row, text)| {
                 let end = start + text.chars().count();
@@ -1497,12 +1498,13 @@ impl RuntimeTraceApi {
                     .ruby_spans
                     .iter()
                     .filter_map(|span| {
-                        (span.start_char >= start && span.end_char <= end).then(|| {
-                            RuntimeRubySpan {
-                                start_char: span.start_char - start,
-                                end_char: span.end_char - start,
-                                reading: span.reading.clone(),
-                            }
+                        let fits = span.start_char >= start
+                            && span.start_char < end
+                            && (span.end_char <= end || row == last_row);
+                        fits.then(|| RuntimeRubySpan {
+                            start_char: span.start_char - start,
+                            end_char: span.end_char - start,
+                            reading: span.reading.clone(),
                         })
                     })
                     .collect();
@@ -1760,6 +1762,10 @@ impl RuntimeTraceApi {
                 node.text = initial_visible_text;
             }
             node.enabled = true;
+        }
+        if has_visible_glyph {
+            self.apply_visible_ruby_to_node(target);
+            self.apply_visible_styles_to_node(target);
         }
         self.native_message_active = true;
         let duration_ms = self.text_runtime.duration_ms();
@@ -2991,7 +2997,8 @@ pub(crate) fn ruby_draw_runs(
     let mut runs = node.ruby_spans
         .iter()
         .filter_map(|span| {
-            if span.start_char >= span.end_char || span.end_char > chars.len() {
+            let visible_end = span.end_char.min(chars.len());
+            if span.start_char >= span.end_char || span.start_char >= visible_end {
                 return None;
             }
             let mut x_units = 0.0f32;
@@ -3004,13 +3011,17 @@ pub(crate) fn ruby_draw_runs(
                     x_units += wrap_char_units(*ch);
                 }
             }
-            if chars[span.start_char..span.end_char].contains(&'\n') {
+            if chars[span.start_char..visible_end].contains(&'\n') {
                 return None;
             }
-            let body_units = chars[span.start_char..span.end_char]
+            // Anchor horizontal placement to the full compound width so progressive
+            // ruby characters never jitter horizontally as remaining kanji appear.
+            let revealed_units = chars[span.start_char..visible_end]
                 .iter()
                 .map(|ch| wrap_char_units(*ch))
                 .sum::<f32>();
+            let unrevealed_kanji = span.end_char.saturating_sub(visible_end) as f32;
+            let body_units = revealed_units + unrevealed_kanji;
             let reading_units = span.reading.chars().map(wrap_char_units).sum::<f32>();
             let body_width = body_units * node.size;
             let reading_width = reading_units * layout.ruby_height;
@@ -3021,7 +3032,19 @@ pub(crate) fn ruby_draw_runs(
                 + layout.ruby_x_offset;
             let main_y = node.y + layout.body_y_offset + line as f32 * layout.line_height;
             let y = main_y + layout.ruby_y_offset - layout.ruby_height;
-            Some((span.reading.clone(), x, y, layout.ruby_height))
+            let reading = if visible_end >= span.end_char {
+                span.reading.clone()
+            } else {
+                let total_base = span.end_char - span.start_char;
+                let shown_base = visible_end - span.start_char;
+                let total_kana = span.reading.chars().count();
+                let shown_kana = ((total_kana * shown_base) + total_base - 1)
+                    .checked_div(total_base)
+                    .unwrap_or(total_kana)
+                    .clamp(1, total_kana);
+                span.reading.chars().take(shown_kana).collect()
+            };
+            Some((reading, x, y, layout.ruby_height))
         })
         .collect::<Vec<_>>();
     crate::bilingual::deoverlap_ruby_runs(&mut runs);

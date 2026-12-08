@@ -441,6 +441,41 @@ pub(crate) struct OverlayTextRun {
     pub(crate) surface_z: i32,
 }
 
+/// Slice a pre-wrapped subtitle string to its first `visible_chars` non-newline
+/// characters, preserving existing `\n` wraps so lines never reflow mid-reveal.
+pub(crate) fn slice_revealed_subtitle(wrapped: &str, progress: f32) -> Option<String> {
+    if progress >= 1.0 {
+        return Some(wrapped.to_owned());
+    }
+    if progress <= 0.0 {
+        return None;
+    }
+    let total_chars = wrapped.chars().filter(|&c| c != '\n').count();
+    if total_chars == 0 {
+        return None;
+    }
+    let target = ((total_chars as f32 * progress).ceil() as usize).clamp(1, total_chars);
+    if target >= total_chars {
+        return Some(wrapped.to_owned());
+    }
+    let mut out = String::with_capacity(wrapped.len());
+    let mut seen = 0usize;
+    for ch in wrapped.chars() {
+        if ch == '\n' {
+            if seen < target {
+                out.push('\n');
+            }
+            continue;
+        }
+        if seen >= target {
+            break;
+        }
+        out.push(ch);
+        seen += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Compute the secondary Chinese subtitle run for an active message surface in
 /// `BilingualMode::Bilingual` (in logical game coordinates).
 pub(crate) fn build_bilingual_subtitle_run(
@@ -457,6 +492,20 @@ pub(crate) fn build_bilingual_subtitle_run(
     let page = api.message_pages.get(&surface_id)?;
     let cn = page.active_cn_subtitle.as_deref().filter(|s| !s.is_empty())?;
     let surface = api.graph_surfaces.get(&surface_id)?;
+
+    // Synchronize Chinese subtitle typewriter reveal with the primary Japanese text.
+    let reveal_progress = if api.text_runtime.is_animating()
+        && api
+            .text_runtime
+            .target_node
+            .and_then(|id| api.text_nodes.get(&id))
+            .and_then(|n| n.target_surface)
+            == Some(surface_id)
+    {
+        api.text_runtime.reveal_fraction()
+    } else {
+        1.0
+    };
 
     let box_width = (surface.valid_right - surface.valid_left + 1).max(320) as f32;
     let box_height = (surface.valid_bottom - surface.valid_top + 1).max(80) as f32;
@@ -487,8 +536,9 @@ pub(crate) fn build_bilingual_subtitle_run(
         }
         let cn_y = (jp_bottom + gap)
             .min((box_bottom + 4.0 - cn_lines as f32 * cn_line_height).max(jp_bottom + 2.0));
+        let revealed_cn = slice_revealed_subtitle(&wrapped_cn, reveal_progress)?;
         Some(OverlayTextRun {
-            text: wrapped_cn,
+            text: revealed_cn,
             x: parent.0 + surface.valid_left as f32,
             y: cn_y,
             size: cn_size,
@@ -505,8 +555,9 @@ pub(crate) fn build_bilingual_subtitle_run(
         let cn_line_height = 27.0;
         let (wrapped_cn, cn_lines) = wrap_subtitle_text(cn, 920.0, cn_size);
         let cn_y = (896.0 - cn_lines as f32 * cn_line_height).max(800.0);
+        let revealed_cn = slice_revealed_subtitle(&wrapped_cn, reveal_progress)?;
         Some(OverlayTextRun {
-            text: wrapped_cn,
+            text: revealed_cn,
             x: 180.0,
             y: cn_y,
             size: cn_size,
@@ -845,5 +896,59 @@ C\t1-1_0715_01-2\tそんなこと出来ない\t5:7=でき\t我做不到那种事
                 .as_deref(),
             Some("你好世界")
         );
+    }
+
+    #[test]
+    fn subtitle_and_compound_furigana_animate_progressively_without_jitter() {
+        // 1. Subtitle reveal preserves line breaks and progresses smoothly 0 -> 1.
+        assert_eq!(slice_revealed_subtitle("第一行\n第二行", 0.0), None);
+        assert_eq!(
+            slice_revealed_subtitle("第一行\n第二行", 0.5).as_deref(),
+            Some("第一行")
+        );
+        assert_eq!(
+            slice_revealed_subtitle("第一行\n第二行", 0.7).as_deref(),
+            Some("第一行\n第二")
+        );
+        assert_eq!(
+            slice_revealed_subtitle("第一行\n第二行", 1.0).as_deref(),
+            Some("第一行\n第二行")
+        );
+
+        // 2. Compound kanji furigana reveals progressively at constant final X.
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let api = crate::RuntimeTraceApi::new(manager);
+        let mut partial = crate::text::RuntimeTextNode {
+            text: "参".to_owned(),
+            enabled: true,
+            owner_object: None,
+            screen_attached: false,
+            target_surface: None,
+            x: 100.0,
+            y: 200.0,
+            size: 28.0,
+            line_height: 46.0,
+            formatted_layout: true,
+            color: [0.0, 0.0, 0.0, 1.0],
+            z: 0,
+            ruby_spans: vec![RuntimeRubySpan {
+                start_char: 0,
+                end_char: 2,
+                reading: "さんこう".to_owned(),
+            }],
+            style_spans: Vec::new(),
+        };
+        let layout = api.formatted_text_layout(&partial);
+        let runs_half = crate::text::ruby_draw_runs(&partial, layout);
+        assert_eq!(runs_half.len(), 1);
+        assert_eq!(runs_half[0].0, "さん");
+
+        partial.text = "参考".to_owned();
+        let runs_full = crate::text::ruby_draw_runs(&partial, layout);
+        assert_eq!(runs_full.len(), 1);
+        assert_eq!(runs_full[0].0, "さんこう");
+        // Final X must be identical between partial and full reveal (zero horizontal jitter).
+        assert!((runs_half[0].1 - runs_full[0].1).abs() < 1e-4);
     }
 }
