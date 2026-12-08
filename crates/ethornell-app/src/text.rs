@@ -170,6 +170,16 @@ pub(crate) struct MessagePage {
     markup: ParsedMessageMarkup,
     /// Full-message offsets, fixed before typewriter reveal (Itsusora 41F0E0).
     line_offsets: Vec<f32>,
+    /// Original script segments so live bilingual toggling (`Cmd+L`) can
+    /// rebuild the current page cleanly without losing text or ruby.
+    raw_segments: Vec<(String, Option<&'static encoding_rs::Encoding>, bool)>,
+    /// Active secondary Chinese subtitle when in `BilingualMode::Bilingual`.
+    pub(crate) active_cn_subtitle: Option<String>,
+    /// Number of wrapped visual lines in the full page so the bilingual CN
+    /// subtitle stays vertically steady during typewriter reveal.
+    pub(crate) wrapped_line_count: usize,
+    /// Whether bilingual auto-furigana is active on this page.
+    pub(crate) bilingual_auto_ruby: bool,
 }
 
 impl TextState {
@@ -543,6 +553,7 @@ impl RuntimeTraceApi {
     pub(crate) fn clear_bitmap_text(&mut self, bitmap: i32) {
         self.bitmap_text_runs.remove(&bitmap);
         self.text_nodes.remove(&bitmap);
+        self.bitmap_text_overlays.remove(&bitmap);
         self.refresh_bitmap_nodes(bitmap);
     }
 
@@ -1205,6 +1216,63 @@ impl RuntimeTraceApi {
     /// holds. Returns the layout state (the page's origin), the page's whole
     /// wrapped text and how many of its characters were already drawn. The
     /// window's text cursor moves to the end, where the next message starts.
+    /// Parse one raw message segment, substituting JP + full-kanji furigana
+    /// when bilingual mode is active, and returning an optional secondary CN
+    /// subtitle.
+    fn parse_message_segment(
+        &mut self,
+        text: &str,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> (ParsedMessageMarkup, Option<String>, bool) {
+        let link_color = (self.system92_text_render_override != -1)
+            .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
+        let modern = self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused;
+        let bilingual_active = self.bilingual_dict.is_some()
+            && self.bilingual_mode != crate::bilingual::BilingualMode::Original;
+        if bilingual_active
+            && let Some((jp_text, extra_ruby, cn_subtitle)) = self
+                .bilingual_dict
+                .as_ref()
+                .and_then(|dict| dict.lookup_line(self.current_scenario_name.as_deref(), text))
+        {
+            let mut parsed = crate::text_anim::parse_message_markup_for_encoding(
+                &jp_text,
+                &mut self.graph_defaults.ruby_registry,
+                link_color,
+                modern,
+                encoding,
+            );
+            // Merge auto-generated kanji furigana without overriding any
+            // author-provided ruby span on overlapping character ranges.
+            let char_len = parsed.text.chars().count();
+            for span in extra_ruby {
+                if span.start_char >= span.end_char || span.end_char > char_len {
+                    continue;
+                }
+                let overlaps = parsed
+                    .ruby_spans
+                    .iter()
+                    .any(|existing| existing.start_char < span.end_char && span.start_char < existing.end_char);
+                if !overlaps {
+                    parsed.ruby_spans.push(span);
+                }
+            }
+            parsed.ruby_spans.sort_by_key(|s| s.start_char);
+            let subtitle = (self.bilingual_mode == crate::bilingual::BilingualMode::Bilingual)
+                .then_some(cn_subtitle)
+                .flatten();
+            return (parsed, subtitle, true);
+        }
+        let parsed = crate::text_anim::parse_message_markup_for_encoding(
+            text,
+            &mut self.graph_defaults.ruby_registry,
+            link_color,
+            modern,
+            encoding,
+        );
+        (parsed, None, false)
+    }
+
     fn continue_message_page(
         &mut self,
         window: i32,
@@ -1226,28 +1294,33 @@ impl RuntimeTraceApi {
             self.message_pages.get(&window).map_or(1.0, |page| page.font_scale)
         };
         state.font_size = (state.font_size * font_scale).max(1.0);
-        // `92:9F` stores dword_507650; -1 leaves link glyphs uncoloured.
-        let link_color = (self.system92_text_render_override != -1)
-            .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
-        let next = crate::text_anim::parse_message_markup_for_encoding(
-            text, &mut self.graph_defaults.ruby_registry, link_color,
-            self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused, encoding,
-        );
-        let (page_chars, markup) = match self.message_pages.get(&window) {
-            Some(page) => {
-                // window_text_state measured the room from the cursor; the
-                // page is laid out from its origin.
-                state.width += state.x - page.origin_x;
-                state.height += state.y - page.origin_y;
-                state.x = page.origin_x;
-                state.y = page.origin_y;
-                (
-                    page.markup.text.chars().count(),
-                    append_message_markup(&page.markup, next),
-                )
-            }
-            None => (0, next),
-        };
+        let (next, next_cn_subtitle, next_auto_ruby) = self.parse_message_segment(text, encoding);
+        let (page_chars, markup, mut raw_segments, prev_cn_subtitle, prev_auto_ruby) =
+            match self.message_pages.get(&window) {
+                Some(page) => {
+                    // window_text_state measured the room from the cursor; the
+                    // page is laid out from its origin.
+                    state.width += state.x - page.origin_x;
+                    state.height += state.y - page.origin_y;
+                    state.x = page.origin_x;
+                    state.y = page.origin_y;
+                    (
+                        page.markup.text.chars().count(),
+                        append_message_markup(&page.markup, next),
+                        page.raw_segments.clone(),
+                        page.active_cn_subtitle.clone(),
+                        page.bilingual_auto_ruby,
+                    )
+                }
+                None => (0, next, Vec::new(), None, false),
+            };
+        raw_segments.push((text.to_owned(), encoding, dialogue));
+        let active_cn_subtitle = next_cn_subtitle.or(prev_cn_subtitle);
+        let bilingual_auto_ruby = next_auto_ruby || prev_auto_ruby;
+        if bilingual_auto_ruby {
+            let ruby_h = (state.font_size * 0.44).clamp(11.5, 14.0);
+            state.line_height = state.line_height.max(state.font_size + ruby_h + 4.0);
+        }
         let (parsed, map) = wrap_parsed_message(markup.clone(), &state);
         self.system92_text_fragment_records = link_fragment_records(&parsed, &state);
         let committed_chars = map.get(page_chars).copied().unwrap_or_default();
@@ -1262,6 +1335,7 @@ impl RuntimeTraceApi {
         if !parsed.text.is_empty() {
             cursor.last_text_extent = cursor_x.wrapping_sub(state.x as i32);
         }
+        let wrapped_line_count = parsed.text.split('\n').count().max(1);
         self.message_pages.insert(
             window,
             MessagePage {
@@ -1270,9 +1344,90 @@ impl RuntimeTraceApi {
                 origin_y: state.y,
                 markup,
                 line_offsets,
+                raw_segments,
+                active_cn_subtitle,
+                wrapped_line_count,
+                bilingual_auto_ruby,
             },
         );
         (state, parsed, committed_chars)
+    }
+
+    /// Cycle `Bilingual -> JapaneseRuby -> Original` live (`Cmd+L`) and
+    /// immediately re-render every active message page on screen.
+    pub(crate) fn cycle_bilingual_mode(&mut self) -> crate::bilingual::BilingualMode {
+        if self.bilingual_dict.is_none() {
+            return self.bilingual_mode;
+        }
+        self.bilingual_mode = self.bilingual_mode.next();
+        let mode = self.bilingual_mode;
+        let pages: Vec<(i32, MessagePage)> = self
+            .message_pages
+            .iter()
+            .map(|(&window, page)| (window, page.clone()))
+            .collect();
+        for (window, old_page) in pages {
+            if old_page.raw_segments.is_empty() {
+                continue;
+            }
+            let mut state = self.window_text_state(Some(window));
+            state.width += state.x - old_page.origin_x;
+            state.height += state.y - old_page.origin_y;
+            state.x = old_page.origin_x;
+            state.y = old_page.origin_y;
+            state.font_size = (state.font_size * old_page.font_scale).max(1.0);
+            let mut combined = ParsedMessageMarkup::default();
+            let mut active_cn_subtitle = None;
+            let mut bilingual_auto_ruby = false;
+            for (seg_text, seg_enc, _) in &old_page.raw_segments {
+                let (seg_parsed, seg_cn, seg_ruby) = self.parse_message_segment(seg_text, *seg_enc);
+                combined = append_message_markup(&combined, seg_parsed);
+                if seg_cn.is_some() {
+                    active_cn_subtitle = seg_cn;
+                }
+                bilingual_auto_ruby |= seg_ruby;
+            }
+            if bilingual_auto_ruby {
+                let ruby_h = (state.font_size * 0.44).clamp(11.5, 14.0);
+                state.line_height = state.line_height.max(state.font_size + ruby_h + 4.0);
+            }
+            let (wrapped, _) = wrap_parsed_message(combined.clone(), &state);
+            let line_offsets = self.message_line_offsets(window, &wrapped.text, &state);
+            let wrapped_line_count = wrapped.text.split('\n').count().max(1);
+            self.message_pages.insert(
+                window,
+                MessagePage {
+                    font_scale: old_page.font_scale,
+                    origin_x: old_page.origin_x,
+                    origin_y: old_page.origin_y,
+                    markup: combined,
+                    line_offsets,
+                    raw_segments: old_page.raw_segments,
+                    active_cn_subtitle,
+                    wrapped_line_count,
+                    bilingual_auto_ruby,
+                },
+            );
+            let mut updated_node_ids = Vec::new();
+            for (&node_id, node) in self.text_nodes.iter_mut() {
+                if node.target_surface == Some(window) && node.formatted_layout {
+                    node.text = wrapped.text.clone();
+                    node.ruby_spans = wrapped.ruby_spans.clone();
+                    node.style_spans = wrapped.style_spans.clone();
+                    node.line_height = state.line_height;
+                    updated_node_ids.push(node_id);
+                }
+            }
+            if let Some(target_node) = self.text_runtime.target_node
+                && updated_node_ids.contains(&target_node)
+            {
+                let char_count = wrapped.text.chars().count();
+                self.text_runtime
+                    .start_continued_message(wrapped, target_node, char_count);
+            }
+        }
+        tracing::info!(mode = mode.label(), "switched bilingual display mode");
+        mode
     }
 
     /// CProcDspMsgEx::Align (Itsusora 1.66, 41F0E0): align each completed
@@ -1664,13 +1819,19 @@ impl RuntimeTraceApi {
             return RuntimeFormattedTextLayout::plain(node);
         }
         let explicit_height = self.graph_defaults.text_style.ruby_height;
-        let ruby_height = if explicit_height > 0 {
+        let mut ruby_height = if explicit_height > 0 {
             explicit_height
         } else {
             (node.size.max(0.0) as i32).saturating_mul(self.graph_defaults.text_layout.font_percent)
                 / 100
         }
         .max(4) as f32;
+        if self.bilingual_dict.is_some()
+            && self.bilingual_mode != crate::bilingual::BilingualMode::Original
+            && !node.ruby_spans.is_empty()
+        {
+            ruby_height = ruby_height.max((node.size * 0.44).clamp(11.5, 14.0));
+        }
         let ruby_x_offset = self.graph_defaults.text_style.ruby_x_offset as f32;
         let ruby_y_offset = self.graph_defaults.text_style.ruby_y_offset as f32;
         let apply_y_offset = self
@@ -2512,9 +2673,16 @@ fn wrap_parsed_message(
         .ruby_spans
         .into_iter()
         .filter_map(|span| {
+            if span.start_char >= span.end_char {
+                return None;
+            }
+            let start_char = *map.get(span.start_char)?;
+            // Map the inclusive last char (+1) so a newline inserted right after
+            // a line-ending kanji does not get swallowed into the ruby span.
+            let end_char = map.get(span.end_char - 1)?.saturating_add(1);
             Some(RuntimeRubySpan {
-                start_char: *map.get(span.start_char)?,
-                end_char: *map.get(span.end_char)?,
+                start_char,
+                end_char,
                 reading: span.reading,
             })
         })
@@ -2820,7 +2988,7 @@ pub(crate) fn ruby_draw_runs(
     if layout.ruby_height <= 0.0 {
         return Vec::new();
     }
-    node.ruby_spans
+    let mut runs = node.ruby_spans
         .iter()
         .filter_map(|span| {
             if span.start_char >= span.end_char || span.end_char > chars.len() {
@@ -2855,7 +3023,9 @@ pub(crate) fn ruby_draw_runs(
             let y = main_y + layout.ruby_y_offset - layout.ruby_height;
             Some((span.reading.clone(), x, y, layout.ruby_height))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    crate::bilingual::deoverlap_ruby_runs(&mut runs);
+    runs
 }
 
 fn wrap_char_units(ch: char) -> f32 {

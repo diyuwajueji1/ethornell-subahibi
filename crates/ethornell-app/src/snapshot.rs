@@ -436,20 +436,24 @@ pub(crate) fn compose_runtime_region(
     }
 
     if include_text && std::env::var_os("ETHORNELL_SNAPSHOT_HIDE_TEXT").is_none() {
+        let mut emitted_bilingual_subtitles = std::collections::BTreeSet::new();
         for node in api.text_nodes.values().flat_map(|n| api.presentation_text_nodes(n)) {
             if maximum_priority.is_none_or(|maximum| node.z <= maximum)
                 && api.should_draw_text_node(&node)
             {
                 let mut positioned = (*node).clone();
                 positioned.style_spans = api.text_node_style_spans(&node);
+                let mut parent = (0.0f32, 0.0f32, 1.0f32);
                 if let Some(surface) = node
                     .target_surface
                     .filter(|surface| api.graph_surfaces.contains_key(surface))
                 {
                     let (surface_x, surface_y) = api.surface_world_position(surface);
+                    let opacity = api.surface_display_opacity(surface);
+                    parent = (surface_x, surface_y, opacity);
                     positioned.x += surface_x;
                     positioned.y += surface_y;
-                    positioned.color[3] *= api.surface_display_opacity(surface);
+                    positioned.color[3] *= opacity;
                 }
                 positioned.x -= origin[0] as f32;
                 positioned.y -= origin[1] as f32;
@@ -457,14 +461,290 @@ pub(crate) fn compose_runtime_region(
                     .target_surface
                     .and_then(|surface| api.surface_chain_clip(surface))
                     .map(|mut clip| { clip.x -= origin[0] as f32; clip.y -= origin[1] as f32; clip });
-                draw_transformed_text_node(
+                let layout = api.formatted_text_layout(&positioned);
+                let shadow = api.text_node_shadow(&positioned);
+                let ruby_color =
+                    crate::bilingual::resolve_ruby_color(positioned.color, api.ruby_color_override);
+                let ruby_glow = match shadow {
+                    TextNodeShadow::Message(_) => {
+                        crate::bilingual::resolve_ruby_glow(positioned.color, shadow)
+                    }
+                    TextNodeShadow::Default(_) => {
+                        if api.bilingual_dict.is_some()
+                            && api.bilingual_mode != crate::bilingual::BilingualMode::Original
+                        {
+                            crate::bilingual::resolve_ruby_glow(positioned.color, shadow)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                draw_transformed_text_node_styled(
                     &mut out,
                     &positioned,
-                    api.formatted_text_layout(&positioned),
-                    api.text_node_shadow(&positioned),
+                    layout,
+                    shadow,
                     clip,
                     api.named_font_transform(node.target_surface),
+                    ruby_color,
+                    ruby_glow,
                 );
+                if api.bilingual_mode == crate::bilingual::BilingualMode::Bilingual
+                    && let Some(surface_id) = node.target_surface
+                    && emitted_bilingual_subtitles.insert(surface_id)
+                    && let Some(page) = api.message_pages.get(&surface_id)
+                    && let Some(cn) = page.active_cn_subtitle.as_deref()
+                    && !cn.is_empty()
+                    && let Some(surface) = api.graph_surfaces.get(&surface_id)
+                {
+                    let box_width = (surface.valid_right - surface.valid_left + 1).max(320) as f32;
+                    let box_height = (surface.valid_bottom - surface.valid_top + 1).max(80) as f32;
+                    let (cn_color, cn_glow) =
+                        crate::bilingual::resolve_cn_subtitle_style(positioned.color);
+                    let size = positioned.size.max(12.0);
+                    let y = positioned.y + layout.body_y_offset;
+                    if box_height <= 350.0 {
+                        let jp_lines = page
+                            .wrapped_line_count
+                            .max(positioned.text.split('\n').count())
+                            .max(1) as f32;
+                        let jp_bottom = y + (jp_lines - 1.0) * layout.line_height + size;
+                        let box_bottom = parent.1 - origin[1] as f32 + surface.valid_bottom as f32 + 1.0;
+                        let mut cn_size = (size * 0.76).clamp(18.0, 22.0);
+                        let mut cn_line_height = (cn_size * 1.24).round();
+                        let mut gap = if jp_lines <= 1.0 { 12.0 } else { 8.0 };
+                        let (mut wrapped_cn, mut cn_lines) =
+                            crate::bilingual::wrap_subtitle_text(cn, box_width, cn_size);
+                        if jp_bottom + gap + cn_lines as f32 * cn_line_height > box_bottom + 4.0 {
+                            cn_size = 19.0;
+                            cn_line_height = 23.0;
+                            gap = 5.0;
+                            let res = crate::bilingual::wrap_subtitle_text(cn, box_width, cn_size);
+                            wrapped_cn = res.0;
+                            cn_lines = res.1;
+                        }
+                        let cn_y = (jp_bottom + gap).min(
+                            (box_bottom + 4.0 - cn_lines as f32 * cn_line_height)
+                                .max(jp_bottom + 2.0),
+                        );
+                        draw_glow_text_lines(
+                            &mut out,
+                            &wrapped_cn,
+                            parent.0 - origin[0] as f32 + surface.valid_left as f32,
+                            cn_y,
+                            cn_size,
+                            cn_line_height,
+                            cn_color,
+                            Some(cn_glow),
+                            None,
+                        );
+                    } else {
+                        let cn_size = 21.5;
+                        let cn_line_height = 27.0;
+                        let (wrapped_cn, cn_lines) =
+                            crate::bilingual::wrap_subtitle_text(cn, 920.0, cn_size);
+                        let cn_y =
+                            (896.0 - cn_lines as f32 * cn_line_height).max(800.0) - origin[1] as f32;
+                        draw_glow_text_lines(
+                            &mut out,
+                            &wrapped_cn,
+                            180.0 - origin[0] as f32,
+                            cn_y,
+                            cn_size,
+                            cn_line_height,
+                            cn_color,
+                            Some(cn_glow),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        // Mirror Retina window text overlays (speaker names + speaker furigana).
+        for (&window_id, overlays) in &api.window_text_overlays {
+            if !api.graph_object_is_drawable(window_id) {
+                continue;
+            }
+            let Some(surface) = api.graph_surfaces.get(&window_id) else {
+                continue;
+            };
+            if maximum_priority.is_some_and(|maximum| surface.z > maximum) {
+                continue;
+            }
+            let (wx, wy) = api.surface_world_position(window_id);
+            let opacity = api.surface_display_opacity(window_id);
+            if opacity <= 0.001 {
+                continue;
+            }
+            let clip = api
+                .surface_chain_clip(window_id)
+                .map(|mut clip| {
+                    clip.x -= origin[0] as f32;
+                    clip.y -= origin[1] as f32;
+                    clip
+                });
+            for ov in overlays {
+                let color = [ov.color[0], ov.color[1], ov.color[2], ov.color[3] * opacity];
+                let glow = ov.shadow.filter(|s| s.mode == 2).map(|effect| {
+                    ethornell_render::TextGlow {
+                        radius_x: effect.dx.max(0) as u32,
+                        radius_y: effect.dy.max(0) as u32,
+                        rgb: [
+                            (effect.rgb >> 16) as u8,
+                            (effect.rgb >> 8) as u8,
+                            effect.rgb as u8,
+                        ],
+                        concentration: effect.concentration.max(0) as u32,
+                    }
+                });
+                let draw_x = wx + ov.x - origin[0] as f32;
+                let draw_y = wy + ov.y + ((38.0 - ov.size) * 0.35).max(0.0) - origin[1] as f32;
+                draw_glow_text_lines(
+                    &mut out,
+                    &ov.text,
+                    draw_x,
+                    draw_y,
+                    ov.size,
+                    ov.size * 1.25,
+                    color,
+                    glow,
+                    clip,
+                );
+                if api.bilingual_mode != crate::bilingual::BilingualMode::Original
+                    && let Some(spans) = api
+                        .bilingual_dict
+                        .as_ref()
+                        .and_then(|dict| dict.lookup_speaker(&ov.text))
+                {
+                    let ruby_size = (ov.size * 0.40).clamp(11.5, 13.5);
+                    let ruby_color =
+                        crate::bilingual::resolve_ruby_color(color, api.ruby_color_override);
+                    let ruby_glow = crate::bilingual::resolve_ruby_glow(
+                        color,
+                        TextNodeShadow::Message(ov.shadow),
+                    );
+                    let mut runs: Vec<(String, f32, f32, f32)> = spans
+                        .iter()
+                        .map(|span| {
+                            let start_w = span.start_char as f32 * ov.size;
+                            let body_w = (span.end_char - span.start_char) as f32 * ov.size;
+                            let reading_w = span.reading.chars().count() as f32 * ruby_size;
+                            let rx = draw_x + start_w + (body_w - reading_w) * 0.5;
+                            let ry = draw_y - ruby_size - 1.0;
+                            (span.reading.clone(), rx, ry, ruby_size)
+                        })
+                        .collect();
+                    crate::bilingual::deoverlap_ruby_runs(&mut runs);
+                    for (ruby, rx, ry, rsize) in runs {
+                        draw_glow_text_lines(
+                            &mut out,
+                            &ruby,
+                            rx,
+                            ry,
+                            rsize,
+                            rsize * 1.2,
+                            ruby_color,
+                            ruby_glow,
+                            clip,
+                        );
+                    }
+                }
+            }
+        }
+        // Mirror bilingual choice banner overlays.
+        if api.bilingual_mode != crate::bilingual::BilingualMode::Original
+            && let Some(dict) = api.bilingual_dict.as_ref()
+        {
+            for (&object, input) in &api.graph_input_objects {
+                if !input.is_running() || !api.graph_object_is_drawable(input.layer) {
+                    continue;
+                }
+                let Some(surface) = api.graph_surfaces.get(&input.layer) else {
+                    continue;
+                };
+                if maximum_priority.is_some_and(|maximum| surface.z > maximum) {
+                    continue;
+                }
+                let opacity = api.surface_display_opacity(input.layer);
+                if opacity <= 0.05 {
+                    continue;
+                }
+                let (wx, wy) = api.surface_world_position(input.layer);
+                let dark_halo = ethornell_render::TextGlow {
+                    radius_x: 1,
+                    radius_y: 1,
+                    rgb: [10, 14, 24],
+                    concentration: 245,
+                };
+                for region in &input.descriptor.regions {
+                    let Some(src_name) = api.bitmap_source_names.get(&region.normal_resource)
+                    else {
+                        continue;
+                    };
+                    let Some(choice) = dict.lookup_choice(src_name) else {
+                        continue;
+                    };
+                    let (ix, iy) = api
+                        .graph_layers
+                        .iter()
+                        .find_map(|(&id, layer)| {
+                            (layer.hit_id == region.ordinal
+                                && api.surface_controls.contains_layer_for_owner(
+                                    crate::SurfaceControlOwner::InputObject(object),
+                                    id,
+                                ))
+                            .then(|| {
+                                let (lx, ly, _) = api.layer_world_transform(id, layer);
+                                (lx, ly)
+                            })
+                        })
+                        .unwrap_or((wx + region.x as f32, wy + region.y as f32));
+                    let text_x = ix + 112.0 - origin[0] as f32;
+                    let base_y = iy - origin[1] as f32;
+                    let ruby_size = 12.5;
+                    let ruby_color = [156.0 / 255.0, 210.0 / 255.0, 255.0 / 255.0, opacity];
+                    let mut runs: Vec<(String, f32, f32, f32)> = choice
+                        .ruby_spans
+                        .iter()
+                        .map(|span| {
+                            let start_w = span.start_char as f32 * 32.0;
+                            let body_w = (span.end_char - span.start_char) as f32 * 32.0;
+                            let reading_w = span.reading.chars().count() as f32 * ruby_size;
+                            let rx = text_x + start_w + (body_w - reading_w) * 0.5;
+                            let ry = base_y - 7.0;
+                            (span.reading.clone(), rx, ry, ruby_size)
+                        })
+                        .collect();
+                    crate::bilingual::deoverlap_ruby_runs(&mut runs);
+                    for (ruby, rx, ry, rsize) in runs {
+                        draw_glow_text_lines(
+                            &mut out,
+                            &ruby,
+                            rx,
+                            ry,
+                            rsize,
+                            rsize * 1.2,
+                            ruby_color,
+                            Some(dark_halo),
+                            None,
+                        );
+                    }
+                    if api.bilingual_mode == crate::bilingual::BilingualMode::Bilingual
+                        && !choice.cn.is_empty()
+                    {
+                        draw_glow_text_lines(
+                            &mut out,
+                            &choice.cn,
+                            text_x,
+                            base_y + 63.0,
+                            21.0,
+                            26.0,
+                            [248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, opacity * 0.96],
+                            Some(dark_halo),
+                            None,
+                        );
+                    }
+                }
             }
         }
     }
@@ -796,6 +1076,20 @@ fn draw_transformed_text_node(
     clip: Option<crate::graph::RuntimeClipRect>,
     transform: Option<crate::native_graph_sys91::Graph91FontTransform>,
 ) {
+    draw_transformed_text_node_styled(dst, node, layout, shadow, clip, transform, node.color, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_transformed_text_node_styled(
+    dst: &mut DecodedImage,
+    node: &crate::text::RuntimeTextNode,
+    layout: crate::text::RuntimeFormattedTextLayout,
+    shadow: TextNodeShadow,
+    clip: Option<crate::graph::RuntimeClipRect>,
+    transform: Option<crate::native_graph_sys91::Graph91FontTransform>,
+    ruby_color: [f32; 4],
+    ruby_glow: Option<ethornell_render::TextGlow>,
+) {
     if !valid_raster(dst)
         || !valid_text_position(node.x, node.y)
         || !valid_text_raster(node.size, node.text.chars().count())
@@ -899,17 +1193,90 @@ fn draw_transformed_text_node(
     }
 
     for (ruby, x, y, size) in crate::text::ruby_draw_runs(node, layout) {
-        draw_text_run(
-            dst,
-            &font,
-            &ruby,
-            x,
-            y,
-            size,
-            node.color,
-            default_shadow,
-            clip,
-        );
+        if ruby_glow.is_some() {
+            draw_glow_text_lines(
+                dst,
+                &ruby,
+                x,
+                y,
+                size,
+                size * 1.2,
+                ruby_color,
+                ruby_glow,
+                clip,
+            );
+        } else {
+            draw_text_run(
+                dst,
+                &font,
+                &ruby,
+                x,
+                y,
+                size,
+                ruby_color,
+                default_shadow,
+                clip,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glow_text_lines(
+    dst: &mut DecodedImage,
+    text: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    line_height: f32,
+    color: [f32; 4],
+    glow: Option<ethornell_render::TextGlow>,
+    clip: Option<crate::graph::RuntimeClipRect>,
+) {
+    if !valid_raster(dst) || !valid_text_position(x, y) || !valid_text_raster(size, text.chars().count()) {
+        return;
+    }
+    let Some(font) = snapshot_font() else {
+        return;
+    };
+    let shadow = glow.map(|g| TextShadow {
+        mode: 2,
+        dx: g.radius_x as i32,
+        dy: g.radius_y as i32,
+        rgb: ((g.rgb[0] as u32) << 16) | ((g.rgb[1] as u32) << 8) | g.rgb[2] as u32,
+        concentration: g.concentration as i32,
+    });
+    for (line_idx, line) in text.split('\n').enumerate() {
+        let ly = y + line_idx as f32 * line_height;
+        if let Some(effect) = shadow {
+            let mut cursor_x = x;
+            let mut placed = Vec::new();
+            for (idx, ch) in line.chars().enumerate() {
+                let resolved = resolve_glyph(&font, ch);
+                let advance = resolved.advance(size);
+                placed.push(crate::text_layout::PlacedGlyph {
+                    ch,
+                    index: idx,
+                    x: cursor_x,
+                    y: ly,
+                });
+                cursor_x += advance;
+            }
+            if !placed.is_empty() {
+                rasterize_transformed_glyph_records(
+                    dst,
+                    1,
+                    &placed,
+                    size,
+                    color,
+                    &|_| None,
+                    Some(effect),
+                    None,
+                );
+            }
+        } else {
+            draw_text_run(dst, &font, line, x, ly, size, color, None, clip);
+        }
     }
 }
 

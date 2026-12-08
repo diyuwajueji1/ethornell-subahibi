@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 mod animation;
 mod audio_runtime;
 mod auto_input;
+mod bilingual;
 mod bitmap_blend;
 mod bitmap_kernels;
 mod character_image;
@@ -1068,6 +1069,27 @@ impl LazyGraphImage {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct BitmapTextOverlayRecord {
+    pub(crate) clean_bg: DecodedImage,
+    pub(crate) text: String,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) size: f32,
+    pub(crate) color: [f32; 4],
+    pub(crate) shadow: Option<snapshot::TextShadow>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WindowTextOverlay {
+    pub(crate) text: String,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) size: f32,
+    pub(crate) color: [f32; 4],
+    pub(crate) shadow: Option<snapshot::TextShadow>,
+}
+
 struct RuntimeTraceApi {
     host: host_runtime::HostServices,
     manager: ResourceManager,
@@ -1246,6 +1268,20 @@ struct RuntimeTraceApi {
     /// Message text each window holds since its last clear (`text::MessagePage`).
     message_pages: BTreeMap<i32, text::MessagePage>,
     dialogue_font_scale: f32,
+    /// When enabled (`ETHORNELL_NO_SPACE_SKIP=1`), holding Space does not activate
+    /// the skip gate (`0x8000_0000`) or repeat-advance — holding behaves like a tap.
+    no_space_skip: bool,
+    /// When enabled (`ETHORNELL_RETINA_WINDOW_TEXT=1`), Graph92:9C text composited
+    /// onto a window via Graph92:89 (e.g. Subahibi speaker names) is rendered via
+    /// the Retina 2x GPU DrawText pipeline instead of blurry 1x CPU pixels.
+    retina_window_text: bool,
+    ruby_color_override: Option<[f32; 3]>,
+    bilingual_mode: bilingual::BilingualMode,
+    bilingual_dict: Option<Arc<bilingual::BilingualDictionary>>,
+    current_scenario_name: Option<String>,
+    bitmap_text_overlays: BTreeMap<i32, BitmapTextOverlayRecord>,
+    window_text_overlays: BTreeMap<i32, Vec<WindowTextOverlay>>,
+    bitmap_source_names: BTreeMap<i32, String>,
     /// Display objects created or released so far: icon processors,
     /// windows, sprites and groups (see `RuntimeEngine::run_frame`).
     display_changes: u64,
@@ -1775,6 +1811,15 @@ impl RuntimeTraceApi {
             surface_text_buffers: BTreeMap::new(),
             message_pages: BTreeMap::new(),
             dialogue_font_scale: 1.0,
+            no_space_skip: false,
+            retina_window_text: false,
+            ruby_color_override: None,
+            bilingual_mode: bilingual::BilingualMode::Original,
+            bilingual_dict: None,
+            current_scenario_name: None,
+            bitmap_text_overlays: BTreeMap::new(),
+            window_text_overlays: BTreeMap::new(),
+            bitmap_source_names: BTreeMap::new(),
             display_changes: 0,
             graph_knob_states: BTreeMap::new(),
             graph_knob_watches: VecDeque::new(),
@@ -3144,6 +3189,12 @@ impl RuntimeTraceApi {
         self.graph_resources
             .insert(destination, RuntimeGraphResource::whole(key));
         self.graph_bindings.remove(&destination);
+        self.bitmap_text_overlays.remove(&destination);
+        if let Some(src_name) = self.bitmap_source_names.get(&source).cloned() {
+            self.bitmap_source_names.insert(destination, src_name);
+        } else {
+            self.bitmap_source_names.remove(&destination);
+        }
         self.reset_bitmap_auxiliary_pair(destination);
         self.bitmap_dimensions.insert(destination, (width, height));
         self.bitmap_formats.insert(destination, 3);
@@ -3489,6 +3540,11 @@ impl RuntimeTraceApi {
         archive_name: &str,
         resource_name: &str,
     ) -> bool {
+        if let Some(id) = target_id {
+            self.bitmap_source_names
+                .insert(id, resource_name.to_owned());
+            self.bitmap_text_overlays.remove(&id);
+        }
         let key = format!("{archive_name}:{resource_name}");
         if resource_name.contains('/') && !self.graph_images.contains_key(&key) {
             if !self.synthesize_graph_image(archive_name, resource_name, &key) {
@@ -6084,6 +6140,7 @@ impl RuntimeTraceApi {
         self.remove_surface_control_layers(surface);
         self.detach_graph_surface_relations(surface);
         self.graph_bindings.remove(&surface);
+        self.window_text_overlays.remove(&surface);
         // Window backgrounds are private retained copies registered under
         // the Window handle. Leaving this binding behind makes
         // graph_handle_exists reserve the released slot forever. After 16
@@ -8311,6 +8368,12 @@ impl RuntimeTraceApi {
         self.graph_resources
             .insert(destination, RuntimeGraphResource::whole(key));
         self.graph_bindings.remove(&destination);
+        self.bitmap_text_overlays.remove(&destination);
+        if let Some(src_name) = self.bitmap_source_names.get(&source).cloned() {
+            self.bitmap_source_names.insert(destination, src_name);
+        } else {
+            self.bitmap_source_names.remove(&destination);
+        }
         self.bitmap_dimensions.insert(destination, dimensions);
         if let Some(format) = self.bitmap_formats.get(&source).copied() {
             self.bitmap_formats.insert(destination, format);
@@ -10910,6 +10973,15 @@ impl RuntimeEngine {
                         .and_then(|value| value.parse().ok())
                         .filter(|scale| (0.75..=1.0).contains(scale))
                         .unwrap_or(1.0);
+                    api.no_space_skip =
+                        std::env::var("ETHORNELL_NO_SPACE_SKIP").as_deref() == Ok("1");
+                    api.retina_window_text =
+                        std::env::var("ETHORNELL_RETINA_WINDOW_TEXT").as_deref() == Ok("1");
+                }
+                api.ruby_color_override = bilingual::ruby_color_override_from_env();
+                if let Some(dict) = bilingual::BilingualDictionary::load_from_env() {
+                    api.bilingual_dict = Some(Arc::new(dict));
+                    api.bilingual_mode = bilingual::BilingualMode::from_env();
                 }
                 api
             },
@@ -22583,6 +22655,9 @@ fn mark_physically_held(api: &mut RuntimeTraceApi, descriptor: i32) {
 /// 6) clear the first-held latch and count every press; other descriptors
 /// count only an up-to-down edge. Returns whether the record was up.
 fn note_native_input_press(api: &mut RuntimeTraceApi, descriptor: i32) -> bool {
+    if api.no_space_skip && descriptor == 0x20 && api.input_down_descriptors.contains(&0x20) {
+        return false;
+    }
     mark_physically_held(api, descriptor);
     let was_up = api.input_down_descriptors.insert(descriptor);
     let mouse = matches!(descriptor, 1 | 2 | 4 | 5 | 6);
@@ -24322,6 +24397,9 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     fn read_archive_entry_raw(&mut self, archive: &str, entry: &str) -> Option<Vec<u8>> {
         if is_empty_archive_arg(archive) {
             return None;
+        }
+        if archive.to_ascii_lowercase().starts_with("data01") {
+            self.current_scenario_name = Some(entry.to_ascii_lowercase());
         }
         if file_policy::active().is_some() {
             // The VM owns DSC/SDC decoding and native archive status codes.
@@ -26085,6 +26163,9 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                 .cloned()
                 .unwrap_or_default();
             for descriptor in descriptors {
+                if self.no_space_skip && descriptor == 0x20 {
+                    continue;
+                }
                 let down = self.query_key_held(descriptor);
                 any_down |= down;
                 if self.input_poll_active {
@@ -28893,6 +28974,8 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 self.effects.remove_bitmap(bitmap_id);
                 self.bitmap_dimensions.remove(&bitmap_id);
                 self.bitmap_formats.remove(&bitmap_id);
+                self.bitmap_source_names.remove(&bitmap_id);
+                self.bitmap_text_overlays.remove(&bitmap_id);
                 self.reset_bitmap_auxiliary_pair(bitmap_id);
                 let prev_res = self.graph_resources.remove(&bitmap_id);
                 let existed = self.graph_surfaces.remove(&bitmap_id).is_some()
@@ -30301,11 +30384,59 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let work_surface = pop_int_value(stack).unwrap_or_default();
                 // sub_486C10: validators, then sub_440F40 -> sub_42B7F0.
                 self.graph92_check_window_draw(work_surface, resource, x, y, mode, parameter)?;
-                let composited = self
-                    .composite_graph_bitmap(work_surface, resource, x, y, mode, parameter)
-                    .is_some();
+                let overlay_record = if self.retina_window_text {
+                    self.bitmap_text_overlays.get(&resource).cloned()
+                } else {
+                    None
+                };
+                let (src_w, src_h) = self
+                    .bitmap_dimensions
+                    .get(&resource)
+                    .copied()
+                    .or_else(|| {
+                        self.resource_image_region(resource)
+                            .map(|(_, r)| (r.width as u32, r.height as u32))
+                    })
+                    .unwrap_or((0, 0));
+                let composited = if let Some(ref overlay) = overlay_record {
+                    let saved = self.graph_bitmap_image(resource);
+                    self.replace_graph_bitmap_pixels(resource, overlay.clean_bg.clone());
+                    let ok = self
+                        .composite_graph_bitmap(work_surface, resource, x, y, mode, parameter)
+                        .is_some();
+                    if let Some(orig) = saved {
+                        self.replace_graph_bitmap_pixels(resource, orig);
+                    }
+                    ok
+                } else {
+                    self.composite_graph_bitmap(work_surface, resource, x, y, mode, parameter)
+                        .is_some()
+                };
                 if composited {
                     self.refresh_bitmap_nodes(work_surface);
+                }
+                if self.retina_window_text && Self::is_window_surface_handle(work_surface) {
+                    let overlays = self.window_text_overlays.entry(work_surface).or_default();
+                    let rect_right = x.saturating_add(src_w as i32);
+                    let rect_bottom = y.saturating_add(src_h as i32);
+                    overlays.retain(|ov| {
+                        let ox = ov.x.round() as i32;
+                        let oy = ov.y.round() as i32;
+                        !(ox >= x && ox < rect_right && oy >= y && oy < rect_bottom)
+                    });
+                    if let Some(overlay) = overlay_record {
+                        let clean_text = text_anim::normalize_message_text(&overlay.text);
+                        if !clean_text.is_empty() {
+                            overlays.push(WindowTextOverlay {
+                                text: clean_text,
+                                x: (x + overlay.x) as f32,
+                                y: (y + overlay.y) as f32,
+                                size: (overlay.size * self.dialogue_font_scale).max(12.0),
+                                color: overlay.color,
+                                shadow: overlay.shadow,
+                            });
+                        }
+                    }
                 }
                 let message_surface = work_surface.saturating_sub(1);
                 if self.graph_surfaces.contains_key(&message_surface) {
@@ -30484,6 +30615,10 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let pitch_percent = int(6);
                 let kinsoku = int(7) != 0;
                 self.system92_text_fragment_records.clear();
+                let pre_text_bg = (self.retina_window_text
+                    && text.as_deref().is_some_and(|t| !t.is_empty()))
+                .then(|| self.graph_bitmap_image(target))
+                .flatten();
                 let (lines, end) = match text.as_deref().filter(|text| !text.is_empty()) {
                     Some(text) => self
                         .draw_wrapped_bitmap_text(
@@ -30503,6 +30638,22 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         .unwrap_or((1, (x, y))),
                     None => (1, (x, y)),
                 };
+                if let (Some(clean_bg), Some(raw_text)) =
+                    (pre_text_bg, text.as_deref().filter(|t| !t.is_empty()))
+                {
+                    self.bitmap_text_overlays.insert(
+                        target,
+                        BitmapTextOverlayRecord {
+                            clean_bg,
+                            text: raw_text.to_owned(),
+                            x,
+                            y,
+                            size: size as f32,
+                            color,
+                            shadow,
+                        },
+                    );
+                }
                 self.system92_text_output_pair = [end.0, end.1];
                 tracing::info!(
                     target,

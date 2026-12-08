@@ -287,7 +287,19 @@ impl RuntimeGraphInputObject {
 
     /// 448AD0 actions 2..18; action 1 is pointer activation at the host.
     pub(crate) fn native_action(&mut self,action:i32)->bool {
-        let group=self.registered_state;
+        let mut group=self.registered_state;
+        if group < 0 && matches!(action, 5 | 6 | 9..=18) {
+            if let Some(first) = self
+                .descriptor
+                .groups
+                .iter()
+                .find(|g| g.selection_enabled)
+                .map(|g| g.index)
+            {
+                self.registered_state = first;
+                group = first;
+            }
+        }
         let item=self.current_item(group);
         match action {
             2|4=>{self.message_activate(-1,-1,i32::from(action==2),&|_,_|(0,0));return false;}

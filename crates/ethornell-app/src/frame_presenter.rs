@@ -400,6 +400,7 @@ fn compose_commands(
         flattened_z = item.z.max(flattened_z);
         commands.push(texture_command(&item, texture, graph_render_z(flattened_z)));
     }
+    let mut emitted_bilingual_subtitles = std::collections::BTreeSet::new();
     for node in api
         .text_nodes
         .values()
@@ -516,17 +517,31 @@ fn compose_commands(
         let mut positioned = (*node).clone();
         positioned.x = x;
         positioned.y = cursor_y;
-        for (ruby, x, y, size) in text::ruby_draw_runs(&positioned, layout) {
-            validate_text(&ruby, size)?;
-            if let TextNodeShadow::Default(_) = node_shadow
-                && let Some((dx, dy, alpha)) = api.graph_defaults.shadow_for_height(size)
+        let ruby_color = crate::bilingual::resolve_ruby_color(color, api.ruby_color_override);
+        let ruby_glow = match node_shadow {
+            TextNodeShadow::Message(_) => crate::bilingual::resolve_ruby_glow(color, node_shadow),
+            TextNodeShadow::Default(_) => {
+                if api.bilingual_dict.is_some()
+                    && api.bilingual_mode != crate::bilingual::BilingualMode::Original
+                {
+                    crate::bilingual::resolve_ruby_glow(color, node_shadow)
+                } else {
+                    None
+                }
+            }
+        };
+        for (ruby, rx, ry, rsize) in text::ruby_draw_runs(&positioned, layout) {
+            validate_text(&ruby, rsize)?;
+            if ruby_glow.is_none()
+                && let TextNodeShadow::Default(_) = node_shadow
+                && let Some((dx, dy, alpha)) = api.graph_defaults.shadow_for_height(rsize)
             {
                 commands.push(RenderCommand::DrawText {
                     text: ruby.clone(),
-                    x: x + dx as f32,
-                    y: y + dy as f32,
+                    x: rx + dx as f32,
+                    y: ry + dy as f32,
                     color: [0.0, 0.0, 0.0, color[3] * alpha],
-                    size,
+                    size: rsize,
                     line_height: None,
                     styles: Vec::new(),
                     glow: None,
@@ -536,16 +551,277 @@ fn compose_commands(
             }
             commands.push(RenderCommand::DrawText {
                 text: ruby,
-                x,
-                y,
-                color,
-                size,
+                x: rx,
+                y: ry,
+                color: ruby_color,
+                size: rsize,
                 line_height: None,
                 styles: Vec::new(),
-                glow: None,
+                glow: ruby_glow,
                 clip,
                 z,
             });
+        }
+        // Secondary Chinese subtitle in Bilingual mode (Japanese-primary UX).
+        if api.bilingual_mode == crate::bilingual::BilingualMode::Bilingual
+            && let Some(surface_id) = node.target_surface
+            && emitted_bilingual_subtitles.insert(surface_id)
+            && let Some(page) = api.message_pages.get(&surface_id)
+            && let Some(cn) = page.active_cn_subtitle.as_deref()
+            && !cn.is_empty()
+            && let Some(surface) = api.graph_surfaces.get(&surface_id)
+        {
+            let box_width = (surface.valid_right - surface.valid_left + 1).max(320) as f32;
+            let box_height = (surface.valid_bottom - surface.valid_top + 1).max(80) as f32;
+            let (cn_color, cn_glow) = crate::bilingual::resolve_cn_subtitle_style(color);
+            if box_height <= 350.0 {
+                // ADV message box: place Chinese cleanly beneath the Japanese lines.
+                // Use the full wrapped page line count so CN stays steady during reveal.
+                let jp_lines = page
+                    .wrapped_line_count
+                    .max(node.text.split('\n').count())
+                    .max(1) as f32;
+                let jp_bottom = y + (jp_lines - 1.0) * layout.line_height + size;
+                let box_bottom = parent.1 + surface.valid_bottom as f32 + 1.0;
+                let mut cn_size = (size * 0.76).clamp(18.0, 22.0);
+                let mut cn_line_height = (cn_size * 1.24).round();
+                let mut gap = if jp_lines <= 1.0 { 12.0 } else { 8.0 };
+                let (mut wrapped_cn, mut cn_lines) =
+                    crate::bilingual::wrap_subtitle_text(cn, box_width, cn_size);
+                if jp_bottom + gap + cn_lines as f32 * cn_line_height > box_bottom + 4.0 {
+                    cn_size = 19.0;
+                    cn_line_height = 23.0;
+                    gap = 5.0;
+                    let res = crate::bilingual::wrap_subtitle_text(cn, box_width, cn_size);
+                    wrapped_cn = res.0;
+                    cn_lines = res.1;
+                }
+                let cn_y = (jp_bottom + gap)
+                    .min((box_bottom + 4.0 - cn_lines as f32 * cn_line_height).max(jp_bottom + 2.0));
+                if validate_text(&wrapped_cn, cn_size).is_ok() {
+                    commands.push(RenderCommand::DrawText {
+                        text: wrapped_cn,
+                        x: parent.0 + surface.valid_left as f32,
+                        y: cn_y,
+                        color: cn_color,
+                        size: cn_size,
+                        line_height: Some(cn_line_height),
+                        styles: Vec::new(),
+                        glow: Some(cn_glow),
+                        clip: None,
+                        z,
+                    });
+                }
+            } else {
+                // Full-screen NVL narration: keep the poetic JP page clean and
+                // pin the active line's Chinese translation in a calm footer band.
+                let cn_size = 21.5;
+                let cn_line_height = 27.0;
+                let (wrapped_cn, cn_lines) =
+                    crate::bilingual::wrap_subtitle_text(cn, 920.0, cn_size);
+                let cn_y = (896.0 - cn_lines as f32 * cn_line_height).max(800.0);
+                if validate_text(&wrapped_cn, cn_size).is_ok() {
+                    commands.push(RenderCommand::DrawText {
+                        text: wrapped_cn,
+                        x: 180.0,
+                        y: cn_y,
+                        color: cn_color,
+                        size: cn_size,
+                        line_height: Some(cn_line_height),
+                        styles: Vec::new(),
+                        glow: Some(cn_glow),
+                        clip: None,
+                        z,
+                    });
+                }
+            }
+        }
+    }
+    // Retina 2x GPU overlays for Graph92:9C text composited onto windows (e.g. speaker names).
+    for (&window_id, overlays) in &api.window_text_overlays {
+        if !api.graph_object_is_drawable(window_id) {
+            continue;
+        }
+        let Some(surface) = api.graph_surfaces.get(&window_id) else {
+            continue;
+        };
+        let (wx, wy) = api.surface_world_position(window_id);
+        let opacity = api.surface_display_opacity(window_id);
+        if opacity <= 0.001 {
+            continue;
+        }
+        let z = text_render_z(surface.z);
+        let clip = api
+            .surface_chain_clip(window_id)
+            .map(|c| [c.x, c.y, c.width, c.height]);
+        for ov in overlays {
+            if validate_text(&ov.text, ov.size).is_err() {
+                continue;
+            }
+            let color = [ov.color[0], ov.color[1], ov.color[2], ov.color[3] * opacity];
+            let glow = ov.shadow.filter(|s| s.mode == 2).map(|effect| TextGlow {
+                radius_x: effect.dx.max(0) as u32,
+                radius_y: effect.dy.max(0) as u32,
+                rgb: [
+                    (effect.rgb >> 16) as u8,
+                    (effect.rgb >> 8) as u8,
+                    effect.rgb as u8,
+                ],
+                concentration: effect.concentration.max(0) as u32,
+            });
+            let draw_x = wx + ov.x;
+            let draw_y = wy + ov.y + ((38.0 - ov.size) * 0.35).max(0.0);
+            commands.push(RenderCommand::DrawText {
+                text: ov.text.clone(),
+                x: draw_x,
+                y: draw_y,
+                color,
+                size: ov.size,
+                line_height: None,
+                styles: Vec::new(),
+                glow,
+                clip,
+                z,
+            });
+            if api.bilingual_mode != crate::bilingual::BilingualMode::Original
+                && let Some(spans) = api
+                    .bilingual_dict
+                    .as_ref()
+                    .and_then(|dict| dict.lookup_speaker(&ov.text))
+            {
+                let ruby_size = (ov.size * 0.40).clamp(11.5, 13.5);
+                let ruby_color = crate::bilingual::resolve_ruby_color(color, api.ruby_color_override);
+                let ruby_glow = crate::bilingual::resolve_ruby_glow(
+                    color,
+                    TextNodeShadow::Message(ov.shadow),
+                );
+                let mut runs: Vec<(String, f32, f32, f32)> = spans
+                    .iter()
+                    .map(|span| {
+                        let start_w = span.start_char as f32 * ov.size;
+                        let body_w = (span.end_char - span.start_char) as f32 * ov.size;
+                        let reading_w = span.reading.chars().count() as f32 * ruby_size;
+                        let rx = draw_x + start_w + (body_w - reading_w) * 0.5;
+                        let ry = draw_y - ruby_size - 1.0;
+                        (span.reading.clone(), rx, ry, ruby_size)
+                    })
+                    .collect();
+                crate::bilingual::deoverlap_ruby_runs(&mut runs);
+                for (ruby, rx, ry, rsize) in runs {
+                    if validate_text(&ruby, rsize).is_ok() {
+                        commands.push(RenderCommand::DrawText {
+                            text: ruby,
+                            x: rx,
+                            y: ry,
+                            color: ruby_color,
+                            size: rsize,
+                            line_height: None,
+                            styles: Vec::new(),
+                            glow: ruby_glow,
+                            clip,
+                            z,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Bilingual choice banner overlays (furigana + Chinese translation for untranslated choice images).
+    if api.bilingual_mode != crate::bilingual::BilingualMode::Original
+        && let Some(dict) = api.bilingual_dict.as_ref()
+    {
+        for (&object, input) in &api.graph_input_objects {
+            if !input.is_running() || !api.graph_object_is_drawable(input.layer) {
+                continue;
+            }
+            let Some(surface) = api.graph_surfaces.get(&input.layer) else {
+                continue;
+            };
+            let opacity = api.surface_display_opacity(input.layer);
+            if opacity <= 0.05 {
+                continue;
+            }
+            let z = text_render_z(surface.z);
+            let (wx, wy) = api.surface_world_position(input.layer);
+            for region in &input.descriptor.regions {
+                let Some(src_name) = api.bitmap_source_names.get(&region.normal_resource) else {
+                    continue;
+                };
+                let Some(choice) = dict.lookup_choice(src_name) else {
+                    continue;
+                };
+                let (ix, iy) = api
+                    .graph_layers
+                    .iter()
+                    .find_map(|(&id, layer)| {
+                        (layer.hit_id == region.ordinal
+                            && api.surface_controls.contains_layer_for_owner(
+                                crate::SurfaceControlOwner::InputObject(object),
+                                id,
+                            ))
+                        .then(|| {
+                            let (lx, ly, _) = api.layer_world_transform(id, layer);
+                            (lx, ly)
+                        })
+                    })
+                    .unwrap_or((wx + region.x as f32, wy + region.y as f32));
+                // Printed choice banner text sits at ~(ix + 112, iy + 13) with ~32px glyph pitch.
+                let text_x = ix + 112.0;
+                let ruby_size = 12.5;
+                let ruby_color = [156.0 / 255.0, 210.0 / 255.0, 255.0 / 255.0, opacity];
+                let dark_halo = TextGlow {
+                    radius_x: 1,
+                    radius_y: 1,
+                    rgb: [10, 14, 24],
+                    concentration: 245,
+                };
+                let mut runs: Vec<(String, f32, f32, f32)> = choice
+                    .ruby_spans
+                    .iter()
+                    .map(|span| {
+                        let start_w = span.start_char as f32 * 32.0;
+                        let body_w = (span.end_char - span.start_char) as f32 * 32.0;
+                        let reading_w = span.reading.chars().count() as f32 * ruby_size;
+                        let rx = text_x + start_w + (body_w - reading_w) * 0.5;
+                        let ry = iy - 7.0;
+                        (span.reading.clone(), rx, ry, ruby_size)
+                    })
+                    .collect();
+                crate::bilingual::deoverlap_ruby_runs(&mut runs);
+                for (ruby, rx, ry, rsize) in runs {
+                    if validate_text(&ruby, rsize).is_ok() {
+                        commands.push(RenderCommand::DrawText {
+                            text: ruby,
+                            x: rx,
+                            y: ry,
+                            color: ruby_color,
+                            size: rsize,
+                            line_height: None,
+                            styles: Vec::new(),
+                            glow: Some(dark_halo),
+                            clip: None,
+                            z,
+                        });
+                    }
+                }
+                if api.bilingual_mode == crate::bilingual::BilingualMode::Bilingual
+                    && !choice.cn.is_empty()
+                    && validate_text(&choice.cn, 21.0).is_ok()
+                {
+                    commands.push(RenderCommand::DrawText {
+                        text: choice.cn.clone(),
+                        x: text_x,
+                        y: iy + 63.0,
+                        color: [248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, opacity * 0.96],
+                        size: 21.0,
+                        line_height: None,
+                        styles: Vec::new(),
+                        glow: Some(dark_halo),
+                        clip: None,
+                        z,
+                    });
+                }
+            }
         }
     }
     for (text, x, y, size) in api.user_modeless_dialog_text_lines() {

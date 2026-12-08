@@ -339,8 +339,20 @@ impl ApplicationHandler for WindowApp {
                                         .then(|| Fullscreen::Borderless(window.current_monitor())));
                                 }
                             }
+                            MacWindowShortcut::CycleBilingualMode => {
+                                if let Some(rt) = runtime.as_mut() {
+                                    rt.api.cycle_bilingual_mode();
+                                    window.request_redraw();
+                                }
+                            }
                         }
                     }
+                    return;
+                }
+                if repeat
+                    && code == KeyCode::Space
+                    && runtime.as_ref().is_some_and(|rt| rt.api.no_space_skip)
+                {
                     return;
                 }
                 if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
@@ -964,6 +976,7 @@ enum MacWindowShortcut {
     Close,
     Minimize,
     ToggleFullscreen,
+    CycleBilingualMode,
 }
 
 fn mac_window_shortcut(
@@ -975,6 +988,7 @@ fn mac_window_shortcut(
         KeyCode::KeyW if mods == M::META => Some(MacWindowShortcut::Close),
         KeyCode::KeyM if mods == M::META => Some(MacWindowShortcut::Minimize),
         KeyCode::KeyF if mods == M::META | M::CONTROL => Some(MacWindowShortcut::ToggleFullscreen),
+        KeyCode::KeyL if mods == M::META => Some(MacWindowShortcut::CycleBilingualMode),
         _ => None,
     }
 }

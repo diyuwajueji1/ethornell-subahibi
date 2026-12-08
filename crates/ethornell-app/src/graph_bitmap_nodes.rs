@@ -202,6 +202,9 @@ impl RuntimeTraceApi {
                 self.graph_image_revisions.insert(key.clone(), revision);
                 self.graph_resources
                     .insert(destination, RuntimeGraphResource::whole(key));
+                if let Some(src_name) = self.bitmap_source_names.get(&source).cloned() {
+                    self.bitmap_source_names.insert(destination, src_name);
+                }
                 self.refresh_bitmap_nodes(destination);
                 return 0;
             }
@@ -267,6 +270,9 @@ impl RuntimeTraceApi {
         self.store_graph_image(key.clone(), destination_image);
         self.graph_resources
             .insert(destination, RuntimeGraphResource::whole(key));
+        if let Some(src_name) = self.bitmap_source_names.get(&source).cloned() {
+            self.bitmap_source_names.insert(destination, src_name);
+        }
         self.copy_bitmap_text_region(source, destination, x, y, width as i32, height as i32);
         self.refresh_bitmap_nodes(destination);
         0
