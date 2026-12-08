@@ -1,96 +1,229 @@
-# ethornell-rs
+# ethornell-subahibi (macOS Native Metal Fork)
 
-`ethornell-rs` is a reimplementation of the Ethornell / BURIKO General Interpreter (a.k.a. "BGI") visual novel engine.
+> **Upstream & License**: This repository is a Subahibi-focused macOS fork of [`xmoezzz/ethornell-rs`](https://github.com/xmoezzz/ethornell-rs), preserving the complete upstream Git history and distributed under the original **Mozilla Public License Version 2.0 (MPL-2.0)** (see [`LICENSE`](./LICENSE)).
+>
+> **Engine Only**: This repository contains **only** the open-source engine and generic helper tools. It does **not** include any copyrighted game data, `.arc` archives, scripts, artwork, fonts, audio, videos, or translations. You must supply your own legally obtained copy of *Subarashiki Hibi* (*素晴らしき日々 ～不連続存在～*).
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./images/desktop-title.jpg" width="100%"><br>
-      <b>Desktop</b><br>
-      <sub>千の刃濤、桃花染の皇姫 体験版 (BGI 1.622), title screen.</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./images/desktop-scene.jpg" width="100%"><br>
-      <b>Desktop</b><br>
-      <sub>Character sprites, face window and message window.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./images/web.jpg" width="100%"><br>
-      <b>Web</b><br>
-      <sub>The same game in Chrome (WebAssembly, WebGL2).</sub>
-    </td>
-    <td width="50%"></td>
-  </tr>
-</table>
+A dedicated macOS (Apple Silicon / Metal) build of **ethornell-rs** tuned specifically for *Subarashiki Hibi* (*Wonderful Everyday*):
 
-The runtime detects the native game identifier from the comparison in
-`system.arc:ipl._bp`. If detection is unavailable, the identifier falls back to
-`Tayutama2TV`. For example:
+- **Independent Native Apple Metal 2D Renderer**: Direct `objc2-metal` backend without `wgpu`, with completion-tracked staging blits, GPU screen filters, and single-copy archive image uploads (releases immutable CPU texture copies after GPU upload to keep memory low).
+- **Native AVFoundation Hardware Movie Playback**: Drops bundled software MPEG/Flash/video decoders on macOS and decodes hardware-accelerated HEVC/H.264 `.mp4` files from `<game_dir>/movies/` via Apple VideoToolbox / AVFoundation.
+- **Mixed UTF-8 BOM + CP932 Script Support**: Seamlessly decodes Traditional/Simplified Chinese patches that mix UTF-8 BOM strings with legacy CP932 system files.
+- **JP-Primary Bilingual + Full-Kanji Furigana Overlay (`Cmd+L`)**: Optional non-destructive runtime overlay (zero modification to `.arc` files, 100% save compatibility) supporting:
+  - Live `Cmd+L` cycling: **Bilingual (JP + Full Furigana + CN Subtitle)** → **Japanese + Full Furigana** → **Original Script**.
+  - Contrast-adaptive furigana palette (Deep Sky Cerulean `#1E4D7B` + white halo on light ADV dialogue boxes; Soft Sky Ice `#9CD2FF` + dark halo on dark NVL narration / choice banners; overrideable via `ETHORNELL_RUBY_COLOR`).
+  - Automatic furigana de-overlapping and steady CN subtitle placement during typewriter reveal.
+  - Optional furigana + translation overlays for untranslated choice banner images.
+- **Retina Speaker Name Box**: Routes `Graph92:9C` → `Graph92:89` speaker name text through the same 2x Retina GPU text pipeline, dialogue scale (`ETHORNELL_DIALOGUE_SCALE`), glow, and speaker furigana as the dialogue body.
+- **Subahibi Gameplay & macOS Polish**:
+  - `ETHORNELL_NO_SPACE_SKIP=1`: Holding Space behaves identically to a single press instead of triggering fast-forward (`Ctrl` still fast-forwards).
+  - Keyboard choice navigation fix when initial focus group is `-1`.
+  - Subahibi config menu fix (`ETHORNELL_SUBAHIBI_CONFIG_FIX=1`), volume curve calibration (`ETHORNELL_SUBAHIBI_VOLUME_CURVE=1`), and edge-to-edge fullscreen (`ETHORNELL_MAC_EDGE_TO_EDGE=1`).
+
+---
+
+## Supported Game Editions
+
+| Edition | Status | Notes |
+| --- | --- | --- |
+| **素晴らしき日々 15th Anniversary Edition** (JP & UTF-8 BOM TC Patch) | Verified | Full ADV/NVL, Metal filters, AVFoundation movies, bilingual furigana overlay, saves |
+| **素晴らしき日々 Full Voice HD (2018)** | Testing in progress | Compatibility test & follow-up notes being verified right after initial open-source publish |
+
+---
+
+## Quick Deploy with an LLM Coding Agent
+
+If you use an AI coding agent (Claude Code, Codex, Antigravity, Cursor, etc.), copy and paste the prompt below and replace `<GAME_DIR>` (and optionally `<JP_BACKUP_DIR>` if you want the JP-primary bilingual + furigana overlay):
+
+```text
+Please deploy the Subahibi-optimized macOS Metal Ethornell engine from this repository (https://github.com/diyuwajueji1/ethornell-subahibi) for my local copy of Subahibi at:
+  GAME_DIR="<REPLACE_WITH_YOUR_GAME_DIR>"
+(Optional, only if I also have an unpatched Japanese copy for JP-primary bilingual + furigana mode:)
+  JP_BACKUP_DIR="<OPTIONAL_JP_GAME_DIR_OR_LEAVE_EMPTY>"
+
+Follow these exact requirements without modifying any original .arc files or existing saves in GAME_DIR:
+1. Verify prerequisites on macOS (Apple Silicon): Xcode Command Line Tools, Rust toolchain (cargo), and ffmpeg (install via Homebrew if missing).
+2. Clone this repo and build the release binary:
+     cargo build --release -p ethornell-cli
+3. CRITICAL — Video Transcoding for Apple AVFoundation:
+   This macOS build uses native AVFoundation hardware movie decoding and does NOT include software MPEG-1/DirectShow decoders.
+   - Discover all .mpg movie entries inside GAME_DIR using:
+       ./target/release/ethornell resource-list --game "$GAME_DIR" | grep -i '\.mpg'
+     (Typically: op.mpg, carsed.mpg, fsmile.mpg, hill.mpg, ed_air.mpg.)
+   - Extract each .mpg to a temporary directory via `./target/release/ethornell resource-read --game "$GAME_DIR" --name "<name>" --out "/tmp/<name>"`.
+   - Transcode each extracted movie into "$GAME_DIR/movies/<lowercase_stem>.mp4" with hardware-compatible HEVC (`-c:v hevc_videotoolbox -tag:v hvc1 -pix_fmt yuv420p -q:v 65`) or H.264 (`-c:v h264_videotoolbox -pix_fmt yuv420p -b:v 8M`), AAC-LC audio (`-c:a aac -ar 48000 -ac 2 -b:a 192k`), and `-movflags +faststart`. Verify every output MP4 with `ffprobe` and clean up temporary .mpg files.
+4. Font check:
+   Ensure a CJK font covering both Japanese and the patch's Chinese characters (e.g., Traditional Chinese + Japanese) is available and configured via `ETHORNELL_FONT`.
+5. Optional Bilingual JP+Furigana Dictionary:
+   If JP_BACKUP_DIR is provided, run `tools/build_bilingual_dict.py` with `uv run --with fugashi --with unidic-lite --with pykakasi` to generate `subahibi_bilingual.tsv` and place it inside the app bundle's `Contents/Resources/`.
+6. Build `/Applications/Subahibi.app`:
+   - Place the compiled binary at `Contents/MacOS/ethornell-macos` and a tiny Mach-O or launcher executable at `Contents/MacOS/Subahibi` that sets `ETHORNELL_FONT` and execs `ethornell-macos --text-encoding cp932 "$GAME_DIR"`.
+   - Configure `Contents/Info.plist` with `CFBundleIdentifier` (e.g. `local.subahibi.ethornell`), `NSHighResolutionCapable=true`, and `LSEnvironment`:
+       ETHORNELL_PORTABLE=1
+       ETHORNELL_MAC_EDGE_TO_EDGE=1
+       ETHORNELL_DIALOGUE_SCALE=0.85
+       ETHORNELL_RETINA_WINDOW_TEXT=1
+       ETHORNELL_NO_SPACE_SKIP=1
+       ETHORNELL_SUBAHIBI_CONFIG_FIX=1
+       ETHORNELL_SUBAHIBI_VOLUME_CURVE=1
+     (plus `ETHORNELL_BILINGUAL_DICT` and `ETHORNELL_BILINGUAL_MODE=bilingual` if generated).
+   - Ad-hoc codesign INSIDE-OUT (do NOT pass `--deep` on the outer `.app`, so macOS LaunchServices and audio tools like SoundSource identify the app properly):
+       codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/ethornell-macos"
+       codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/Subahibi"
+       codesign --force --sign - "/Applications/Subahibi.app"
+       codesign --verify --deep --strict "/Applications/Subahibi.app"
+       /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Subahibi.app"
+7. Run a quick headless smoke test against an isolated temporary shadow directory (hardlinking .arc files, never writing to GAME_DIR's UserData) to confirm the title screen and text rendering work, then clean up all temporary files.
+```
+
+---
+
+## Manual Installation Guide (macOS)
+
+### 1. Prerequisites
+
+- macOS on Apple Silicon (Metal GPU + VideoToolbox)
+- Xcode Command Line Tools (`xcode-select --install`)
+- Rust toolchain (`rustup` / `cargo`)
+- `ffmpeg` (for video transcoding): `brew install ffmpeg`
+- Optional for bilingual furigana dictionary generation: `uv` (`brew install uv`)
+
+### 2. Build the Engine
 
 ```sh
-cargo run -p ethornell-cli -- run --game /path/to/game
+git clone https://github.com/diyuwajueji1/ethornell-subahibi.git
+cd ethornell-subahibi
+cargo build --release -p ethornell-cli
 ```
 
-`--game` locates the resource archives, loose files, and user data.
+The compiled binary is at `./target/release/ethornell`.
 
-Movie playback includes MPEG/BMV and MP4. MP4 supports H.264, VP9 and AV1 video
-with AAC-LC audio through Rust decoders. No additional feature flags are needed.
+### 3. Transcode In-Game Movies (Important — Do Not Skip!)
 
-Without arguments (a double-click), `ethornell` asks for the game folder;
-`ethornell /path/to/sun_flower` plays it directly.
+This macOS build intentionally strips bundled software MPEG-1 / WMV / DirectShow decoders in favor of native Apple **AVFoundation** hardware decoding (`crates/ethornell-app/src/mac_av_movie.rs`). Without transcoded `.mp4` files in `<GAME_DIR>/movies/`, opening/ending movies will be skipped or fail to play.
 
-Builds for Windows (x86_64), Linux (x86_64 and AArch64),
-macOS (a universal `Ethornell.app`), Android (APK), iOS (unsigned IPA), the
-web (a static page), Nintendo Switch (NRO) and PS Vita (VPK) are published on
-[GitHub Releases](https://github.com/xmoezzz/ethornell-rs/releases).
-The `pre-release` entry follows `main`; `v*` tags publish versioned releases.
-See [`platform/`](platform/README.md) for building and using each platform,
-including the Android and iOS apps and the console ports.
+1. List all `.mpg` movie resources packed in your game archives:
 
-The window uses the game's icon from `icon.png`, an `.ico` file, or the icon
-resources embedded in its Windows executable, in that order.
-
-## Game configuration
-
-An optional `config.toml` sits in the game directory beside its ARC files.
-For a translation with GBK BCS strings and CP932 system files, use this example.
-
-```toml
-[game]
-system_nls = "sjis"
-nls = "gbk"
+```sh
+GAME_DIR="/path/to/your/Subahibi"
+./target/release/ethornell resource-list --game "$GAME_DIR" | grep -i '\.mpg'
 ```
 
-- `system_nls` is the default code page for system script strings and archive
-  entry names. It defaults to `sjis` (CP932).
-- `nls` is the code page for the BCS string pool. It inherits `system_nls` when
-  omitted. Use one encoding for the entire pool.
+In *Subahibi*, there are typically 5 movies: `op.mpg`, `carsed.mpg`, `fsmile.mpg`, `hill.mpg`, and `ed_air.mpg`.
 
-Both keys accept `sjis`, `gbk`, and `utf8`. On Android and iOS, the launcher's
-GBK preference supplies a per-game fallback when `nls` is omitted. A value in
-`config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
-for details.
+2. Extract and transcode each movie into `<GAME_DIR>/movies/<stem>.mp4`:
 
-When an executable cannot identify the native API set, the engine can use
-BP scripts to select one. After a successful VM startup, the engine saves
-the result as `api-profile-<fingerprint>.toml` in the writable user data
-directory. The filename identifies the analyzed BP scripts and the analysis
-revision. The file contains the selected `api-set` ID. See
-[ADR 0010](src/adr/0010-bp-api-set-detection-cache.md) for platform paths.
+```sh
+mkdir -p "$GAME_DIR/movies" /tmp/subahibi-mpg
 
-## Claims
-<p align="center">
-  <img src="icon/crysirror.svg" width="160" height="160" alt="CrySirror logo">
-</p>
+for name in op.mpg carsed.mpg fsmile.mpg hill.mpg ed_air.mpg; do
+  stem="${name%.*}"
+  ./target/release/ethornell resource-read \
+    --game "$GAME_DIR" --name "$name" --out "/tmp/subahibi-mpg/$name"
 
-This project belongs to `CrySirror` [project](https://github.com/xmoezzz/CrySirror), which is a unified engine backend for visual novels and 3D games. 
+  # Option A: HEVC via Apple VideoToolbox (smaller files, sharp, native Apple Silicon HW decode)
+  # IMPORTANT: `-tag:v hvc1` and `-pix_fmt yuv420p` are REQUIRED for AVFoundation compatibility!
+  ffmpeg -y -i "/tmp/subahibi-mpg/$name" \
+    -c:v hevc_videotoolbox -tag:v hvc1 -pix_fmt yuv420p -q:v 65 \
+    -c:a aac -ar 48000 -ac 2 -b:a 192k \
+    -movflags +faststart \
+    "$GAME_DIR/movies/${stem}.mp4"
+done
 
-1. Bug fixes and improvements for the original Ethornell / BURIKO General Interpreter (a.k.a. "BGI") engine is acceptable in this repository. 
+rm -rf /tmp/subahibi-mpg
+```
 
-2. If you want to support a new platform (e.g. game console), please create an issue or pull request in the `CrySirror` repository instead of this one. 
+> **Encoding pitfalls to avoid**:
+> - **Always include `-pix_fmt yuv420p`**: 10-bit or 4:2:2 pixel formats can fail or fall back awkwardly in AVFoundation pixel buffers.
+> - **For HEVC, always include `-tag:v hvc1`**: Apple AVFoundation rejects `hev1`-tagged MP4 streams. If you prefer H.264 instead, use `-c:v h264_videotoolbox -pix_fmt yuv420p -b:v 8M`.
+> - **Always re-encode audio to AAC-LC (`-c:a aac -ar 48000 -ac 2`)**: Original MPEG-1 Layer II (`mp2`) audio tracks in `.mpg` streams will not play reliably in MP4 under AVFoundation.
+> - **Always include `-movflags +faststart`**: Avoids startup stalls when AVFoundation opens the movie.
+> - **Filename rule**: The engine resolves `<resource>.mpg` to `<GAME_DIR>/movies/<lowercase_stem>.mp4` (or `.mov`).
 
-## License
+### 4. Font & Text Encoding
 
-Licensed under the [Mozilla Public License 2.0](LICENSE).
+- Point `ETHORNELL_FONT` to a `.ttf`/`.otf` font that covers both Japanese kanji/kana and your patch's Chinese character set (e.g., if your patch uses Traditional Chinese, make sure the font includes Traditional Chinese glyphs so no characters render blank).
+- Pass `--text-encoding cp932` when launching. Strings starting with a UTF-8 BOM (`\xEF\xBB\xBF`, used by modern Chinese patches) are automatically decoded as UTF-8 alongside CP932 system files.
+
+### 5. Optional: Generate Bilingual JP-Primary + Full-Kanji Furigana Dictionary
+
+If you own both the original Japanese version and a Chinese-patched version, you can generate a runtime lookup TSV without modifying any `.arc` files:
+
+```sh
+uv run --with fugashi --with unidic-lite --with pykakasi \
+  python3 tools/build_bilingual_dict.py \
+    --jp-game "/path/to/Subahibi_JP_Original" \
+    --cn-game "/path/to/Subahibi_CN_Patched" \
+    --ethornell ./target/release/ethornell \
+    --out ./subahibi_bilingual.tsv
+```
+
+Then set:
+
+```sh
+export ETHORNELL_BILINGUAL_DICT="/path/to/subahibi_bilingual.tsv"
+export ETHORNELL_BILINGUAL_MODE=bilingual
+```
+
+You can also pass `--glossary custom_names.json` for character-specific readings and `--choices-tsv choices.tsv` for untranslated choice banner overlays (see header docstring in [`tools/build_bilingual_dict.py`](./tools/build_bilingual_dict.py)).
+
+### 6. Run from Terminal or Package as a macOS `.app`
+
+**Quick CLI launch**:
+
+```sh
+ETHORNELL_PORTABLE=1 \
+ETHORNELL_MAC_EDGE_TO_EDGE=1 \
+ETHORNELL_DIALOGUE_SCALE=0.85 \
+ETHORNELL_RETINA_WINDOW_TEXT=1 \
+ETHORNELL_NO_SPACE_SKIP=1 \
+ETHORNELL_SUBAHIBI_CONFIG_FIX=1 \
+ETHORNELL_SUBAHIBI_VOLUME_CURVE=1 \
+ETHORNELL_FONT="/path/to/YourCJKFont.ttf" \
+./target/release/ethornell --text-encoding cp932 "/path/to/your/Subahibi"
+```
+
+**macOS `.app` Bundle & Ad-Hoc Codesigning (SoundSource / LaunchServices Friendly)**:
+
+When packaging as `/Applications/Subahibi.app`:
+1. Put `ethornell` at `Contents/MacOS/ethornell-macos` and a small compiled C launcher at `Contents/MacOS/Subahibi` that `execv`s `ethornell-macos` with `--text-encoding cp932` and your game directory (using a native Mach-O launcher rather than a shell script ensures macOS privacy/audio routing tools like SoundSource identify the bundle correctly).
+2. Put all `ETHORNELL_*` settings under `LSEnvironment` in `Contents/Info.plist`.
+3. Sign **inside-out** with a consistent `--identifier` and **do not** use `--deep` on the outer `.app`:
+
+```sh
+codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/ethornell-macos"
+codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/Subahibi"
+codesign --force --sign - "/Applications/Subahibi.app"
+codesign --verify --deep --strict "/Applications/Subahibi.app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Subahibi.app"
+```
+
+---
+
+## Environment Variables & Shortcuts
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ETHORNELL_FONT` | system fallback | Path to `.ttf`/`.otf` font for GPU text rendering |
+| `ETHORNELL_DIALOGUE_SCALE` | `1.0` | Dialogue & speaker text scale factor (recommended `0.85` for Subahibi) |
+| `ETHORNELL_RETINA_WINDOW_TEXT` | `0` | Render `Graph92:9C` → `Graph92:89` window text (speaker names) via 2x Retina GPU pipeline |
+| `ETHORNELL_NO_SPACE_SKIP` | `0` | Disable Space-hold fast-forward & key-repeat (tap Space advances, hold `Ctrl` skips) |
+| `ETHORNELL_BILINGUAL_DICT` | unset | Path to generated `subahibi_bilingual.tsv` dictionary |
+| `ETHORNELL_BILINGUAL_MODE` | `bilingual` | Initial mode: `bilingual`, `jp`, or `original` |
+| `ETHORNELL_RUBY_COLOR` | auto-adaptive | Optional `#RRGGBB` override for furigana color |
+| `ETHORNELL_MAC_EDGE_TO_EDGE` | `0` | Borderless / edge-to-edge macOS presentation |
+| `ETHORNELL_PORTABLE` | `0` | Keep `UserData` and `BGI.gdb` inside the game directory |
+| `ETHORNELL_SUBAHIBI_CONFIG_FIX` | `0` | Subahibi config screen compatibility fix |
+| `ETHORNELL_SUBAHIBI_VOLUME_CURVE` | `0` | Calibrated perceptual audio volume curve for Subahibi |
+
+**macOS Shortcuts**:
+- `Cmd+L`: Live-cycle bilingual mode on the current line (`Bilingual + Furigana` → `JP + Furigana` → `Original`).
+- `Ctrl` (hold): Fast-forward text.
+- `Space` / `Return` / Click: Advance text (with `ETHORNELL_NO_SPACE_SKIP=1`, holding Space acts like a single tap).
+
+---
+
+## Acknowledgments & License
+
+- Upstream engine: [**xmoezzz/ethornell-rs**](https://github.com/xmoezzz/ethornell-rs) — all core BGI/Ethornell VM, archive, script, and cross-platform architecture credit belongs to the upstream authors and contributors.
+- Licensed under the **Mozilla Public License Version 2.0 (MPL-2.0)** — see [`LICENSE`](./LICENSE).
