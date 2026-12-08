@@ -9,7 +9,7 @@ use ethornell_core::{GameRoot, init_tracing};
 use ethornell_image::{decode_cbg_to_png, decode_image, probe_image, write_rgba_png};
 use ethornell_script::{
     BpInstruction,
-    bcs::{BcsCommand, BcsValue, parse_bcs},
+    bcs::{BcsCommand, BcsValue, parse_bcs, parse_bcs_auto, parse_bcs_with_string_encoding},
     calls::{
         CallKey, CallSite, DISPATCH_GROUPS, infer_program_call_arg_counts, instruction_call_key,
         registered_call_summary, scan_program_calls, summarize_call_sites,
@@ -32,7 +32,7 @@ struct Cli {
     /// the program), a folder dialog asks for one; a folder dropped on the
     /// program arrives here.
     game: Option<PathBuf>,
-    /// BCS text encoding: sjis, gbk, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
+    /// BCS text encoding: auto, sjis, gbk, big5, cp1252, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
     #[arg(long, global = true)]
     text_encoding: Option<ethornell_app::TextEncoding>,
 }
@@ -375,7 +375,7 @@ fn main() -> anyhow::Result<()> {
             json,
             limit,
             limit_files,
-        } => run_disasm(file, game, json, limit, limit_files)?,
+        } => run_disasm(file, game, json, limit, limit_files, cli.text_encoding)?,
         Command::Decompile {
             file,
             game,
@@ -1637,12 +1637,23 @@ fn print_call_site_instruction(marker: &str, inst: &BpInstruction) {
     );
 }
 
+fn parse_bcs_for_cli(
+    bytes: &[u8],
+    text_encoding: Option<ethornell_app::TextEncoding>,
+) -> Option<ethornell_script::bcs::BcsProgram> {
+    match text_encoding.and_then(|enc| enc.to_encoding()) {
+        Some(enc) => parse_bcs_with_string_encoding(bytes, enc),
+        None => parse_bcs_auto(bytes),
+    }
+}
+
 fn run_disasm(
     file: Option<PathBuf>,
     game: Option<PathBuf>,
     json: bool,
     limit: Option<usize>,
     limit_files: usize,
+    text_encoding: Option<ethornell_app::TextEncoding>,
 ) -> anyhow::Result<()> {
     if let Some(game) = game {
         let root = GameRoot::new(game)?;
@@ -1684,14 +1695,14 @@ fn run_disasm(
                     .find(|entry| entry.name == name)
                     .context("script entry missing from archive index")?;
                 let bytes = ethornell_archive::extract_entry(Path::new(&archive), entry)?;
-                if let Some(bcs) = parse_bcs(&bytes) {
+                if let Some(bcs) = parse_bcs_for_cli(&bytes, text_encoding) {
                     print_bcs_disasm(&bcs.commands, json, limit)?;
                 } else {
                     print_disasm(&disassemble_bp(&bytes), json, limit)?;
                 }
             } else {
                 let bytes = std::fs::read(&path)?;
-                if let Some(bcs) = parse_bcs(&bytes) {
+                if let Some(bcs) = parse_bcs_for_cli(&bytes, text_encoding) {
                     print_bcs_disasm(&bcs.commands, json, limit)?;
                 } else {
                     print_disasm(&disassemble_file(&path)?, json, limit)?;
@@ -1703,7 +1714,7 @@ fn run_disasm(
 
     let file = file.context("disasm requires <file> or --game <dir>")?;
     let bytes = std::fs::read(&file)?;
-    if let Some(bcs) = parse_bcs(&bytes) {
+    if let Some(bcs) = parse_bcs_for_cli(&bytes, text_encoding) {
         print_bcs_disasm(&bcs.commands, json, limit)
     } else {
         print_disasm(&disassemble_file(&file)?, json, limit)

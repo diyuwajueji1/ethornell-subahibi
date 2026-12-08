@@ -2455,7 +2455,10 @@ pub struct Vm {
     /// scheduler pass (the root and its children).
     pass_yields: usize,
     graph_text_encoding: Option<&'static encoding_rs::Encoding>,
-    game_encodings: Option<(&'static encoding_rs::Encoding, &'static encoding_rs::Encoding)>,
+    game_encodings: Option<(
+        &'static encoding_rs::Encoding,
+        Option<&'static encoding_rs::Encoding>,
+    )>,
     /// Code pages of BCS strings and derived buffers, including their NUL terminators.
     guest_strings: BTreeMap<u32, (u32, &'static encoding_rs::Encoding)>,
     pub stack: Vec<Value>,
@@ -2810,15 +2813,25 @@ impl Vm {
         }
     }
 
-    /// Configure the default game code page and the BCS string-pool code page.
+    /// Configure the default game code page and an explicit BCS string-pool code page.
     pub fn set_game_encodings(
         &mut self,
         system: &'static encoding_rs::Encoding,
         scenario: &'static encoding_rs::Encoding,
     ) {
+        self.set_game_encodings_auto(system, Some(scenario));
+    }
+
+    /// Configure the default game code page and an optional BCS string-pool code
+    /// page (`None` enables per-script automatic encoding detection).
+    pub fn set_game_encodings_auto(
+        &mut self,
+        system: &'static encoding_rs::Encoding,
+        scenario: Option<&'static encoding_rs::Encoding>,
+    ) {
         self.game_encodings = Some((system, scenario));
         for task in &mut self.async_tasks {
-            task.vm.set_game_encodings(system, scenario);
+            task.vm.set_game_encodings_auto(system, scenario);
         }
     }
 
@@ -2827,9 +2840,13 @@ impl Vm {
             .map_or(encoding_rs::SHIFT_JIS, |(system, _)| system)
     }
 
+    pub fn scenario_encoding_override(&self) -> Option<&'static encoding_rs::Encoding> {
+        self.game_encodings.and_then(|(_, scenario)| scenario)
+    }
+
     pub fn scenario_encoding(&self) -> &'static encoding_rs::Encoding {
-        self.game_encodings
-            .map_or(self.system_encoding(), |(_, scenario)| scenario)
+        self.scenario_encoding_override()
+            .unwrap_or_else(|| self.system_encoding())
     }
 
     pub fn run<A>(
@@ -8752,10 +8769,26 @@ impl Vm {
             return Ok(encoding_rs::UTF_8.decode(&bytes).0.into_owned());
         }
         if let Some(encoding) = self.guest_string_encoding(ptr) {
+            if encoding == encoding_rs::UTF_8 {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    return Ok(text.to_owned());
+                }
+                return Ok(self.system_encoding().decode_without_bom_handling(&bytes).0.into_owned());
+            }
+            if ethornell_script::bcs::has_confident_utf8_cjk(&bytes) {
+                return Ok(encoding_rs::UTF_8.decode_without_bom_handling(&bytes).0.into_owned());
+            }
             return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
         }
-        if self.native_utf8_enabled() {
-            if let Ok(text)=std::str::from_utf8(&bytes) {return Ok(text.to_owned());}
+        if self.native_utf8_enabled() || encoding == encoding_rs::UTF_8 {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                return Ok(text.to_owned());
+            }
+            if encoding == encoding_rs::UTF_8 {
+                return Ok(self.system_encoding().decode_without_bom_handling(&bytes).0.into_owned());
+            }
+        } else if ethornell_script::bcs::has_confident_utf8_cjk(&bytes) {
+            return Ok(encoding_rs::UTF_8.decode_without_bom_handling(&bytes).0.into_owned());
         }
         let bytes = if encoding == encoding_rs::SHIFT_JIS {
             engine_shift_jis_bytes(&bytes)
@@ -8907,6 +8940,8 @@ impl Vm {
         }
         if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes).into_owned()
+        } else if ethornell_script::bcs::has_confident_utf8_cjk(bytes) {
+            encoding_rs::UTF_8.decode_without_bom_handling(bytes).0.into_owned()
         } else {
             self.system_encoding().decode_without_bom_handling(bytes).0.into_owned()
         }

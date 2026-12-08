@@ -1,8 +1,8 @@
 //! Shared draw/text API with desktop wgpu and native console GPU presenters.
 mod font;
 mod font_fallback;
-#[cfg(target_os = "ios")]
-mod ios_font;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_font;
 mod shared;
 pub use font::FontProvider;
 pub use font_fallback::{FontFallback, ResolvedGlyph};

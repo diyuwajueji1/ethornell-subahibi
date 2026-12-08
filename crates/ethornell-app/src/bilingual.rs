@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BilingualMode {
-    /// Japanese primary text with full-kanji furigana + Chinese secondary subtitle.
+    /// Japanese primary text with full-kanji furigana + secondary translated subtitle (EN/SC/TC/etc.).
     Bilingual,
-    /// Japanese primary text with full-kanji furigana only (Chinese hidden).
+    /// Japanese primary text with full-kanji furigana only (secondary subtitle hidden).
     JapaneseRuby,
     /// Original script text as-is.
     Original,
@@ -16,7 +16,7 @@ impl BilingualMode {
     pub(crate) fn parse_label(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "jp" | "japanese" | "ruby" => Self::JapaneseRuby,
-            "original" | "cn" | "off" => Self::Original,
+            "original" | "cn" | "en" | "off" => Self::Original,
             _ => Self::Bilingual,
         }
     }
@@ -31,9 +31,9 @@ impl BilingualMode {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Bilingual => "中日对照+全振假名",
-            Self::JapaneseRuby => "纯日文+全振假名",
-            Self::Original => "原中文",
+            Self::Bilingual => "bilingual+furigana",
+            Self::JapaneseRuby => "jp+furigana",
+            Self::Original => "original",
         }
     }
 }
@@ -42,13 +42,17 @@ impl BilingualMode {
 pub(crate) struct BilingualEntry {
     pub(crate) jp: String,
     pub(crate) ruby_spans: Vec<RuntimeRubySpan>,
+    /// Optional explicit secondary subtitle (e.g. English/Chinese translation
+    /// when running against a pure Japanese script). When `None`, the raw
+    /// script line itself is shown as the subtitle if it differs from `jp`.
+    pub(crate) subtitle: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChoiceBannerOverlay {
     pub(crate) jp: String,
     pub(crate) ruby_spans: Vec<RuntimeRubySpan>,
-    pub(crate) cn: String,
+    pub(crate) subtitle: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,19 +93,61 @@ impl BilingualDictionary {
             }
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
-                ["L", cn, jp, spans] => {
-                    let cn = unescape_tsv(cn);
+                ["L", key, jp, spans] => {
+                    let key = unescape_tsv(key);
                     let jp = unescape_tsv(jp);
                     let ruby_spans = parse_ruby_spans(spans);
-                    dict.lines.insert(cn, BilingualEntry { jp, ruby_spans });
+                    dict.lines.insert(
+                        key,
+                        BilingualEntry {
+                            jp,
+                            ruby_spans,
+                            subtitle: None,
+                        },
+                    );
                 }
-                ["P", script, cn, jp, spans] => {
-                    let script = script.to_ascii_lowercase();
-                    let cn = unescape_tsv(cn);
+                ["L", key, jp, spans, subtitle] => {
+                    let key = unescape_tsv(key);
                     let jp = unescape_tsv(jp);
                     let ruby_spans = parse_ruby_spans(spans);
-                    dict.scoped
-                        .insert((script, cn), BilingualEntry { jp, ruby_spans });
+                    let sub = unescape_tsv(subtitle);
+                    dict.lines.insert(
+                        key,
+                        BilingualEntry {
+                            jp,
+                            ruby_spans,
+                            subtitle: (!sub.is_empty()).then_some(sub),
+                        },
+                    );
+                }
+                ["P", script, key, jp, spans] => {
+                    let script = script.to_ascii_lowercase();
+                    let key = unescape_tsv(key);
+                    let jp = unescape_tsv(jp);
+                    let ruby_spans = parse_ruby_spans(spans);
+                    dict.scoped.insert(
+                        (script, key),
+                        BilingualEntry {
+                            jp,
+                            ruby_spans,
+                            subtitle: None,
+                        },
+                    );
+                }
+                ["P", script, key, jp, spans, subtitle] => {
+                    let script = script.to_ascii_lowercase();
+                    let key = unescape_tsv(key);
+                    let jp = unescape_tsv(jp);
+                    let ruby_spans = parse_ruby_spans(spans);
+                    let sub = unescape_tsv(subtitle);
+                    dict.scoped.insert(
+                        (script, key),
+                        BilingualEntry {
+                            jp,
+                            ruby_spans,
+                            subtitle: (!sub.is_empty()).then_some(sub),
+                        },
+                    );
                 }
                 ["S", name, spans] => {
                     let name = unescape_tsv(name);
@@ -110,14 +156,14 @@ impl BilingualDictionary {
                         dict.speakers.insert(name, ruby_spans);
                     }
                 }
-                ["C", resource, jp, spans, cn] => {
+                ["C", resource, jp, spans, subtitle] => {
                     let key = resource.to_ascii_lowercase();
                     dict.choices.insert(
                         key,
                         ChoiceBannerOverlay {
                             jp: unescape_tsv(jp),
                             ruby_spans: parse_ruby_spans(spans),
-                            cn: unescape_tsv(cn),
+                            subtitle: unescape_tsv(subtitle),
                         },
                     );
                 }
@@ -127,17 +173,18 @@ impl BilingualDictionary {
         dict
     }
 
-    /// Look up the Japanese + full-furigana counterpart for a CN script string.
+    /// Look up the Japanese + full-furigana + secondary subtitle entry for a
+    /// script line (supports both translated-script keys and original-JP keys).
     /// Preserves leading form-feed (`\x0c`) and leading/trailing newlines so
     /// BGI page-break / line-break control flow stays 100% intact.
     pub(crate) fn lookup_line(
         &self,
         scenario: Option<&str>,
-        raw_cn: &str,
+        raw_line: &str,
     ) -> Option<(String, Vec<RuntimeRubySpan>, Option<String>)> {
-        let (has_ff, after_ff) = match raw_cn.strip_prefix('\x0c') {
+        let (has_ff, after_ff) = match raw_line.strip_prefix('\x0c') {
             Some(rest) => (true, rest),
-            None => (false, raw_cn),
+            None => (false, raw_line),
         };
         let lead_nl = after_ff.chars().take_while(|&c| c == '\n').count();
         let after_lead = &after_ff[lead_nl..];
@@ -151,7 +198,7 @@ impl BilingualDictionary {
             .and_then(|s| self.scoped.get(&(s.to_ascii_lowercase(), core.to_owned())))
             .or_else(|| self.lines.get(core))?;
 
-        let mut jp = String::with_capacity(raw_cn.len() + entry.jp.len());
+        let mut jp = String::with_capacity(raw_line.len() + entry.jp.len());
         if has_ff {
             jp.push('\x0c');
         }
@@ -173,7 +220,10 @@ impl BilingualDictionary {
                 reading: span.reading.clone(),
             })
             .collect();
-        let subtitle = (core != entry.jp).then(|| core.to_owned());
+        let subtitle = entry
+            .subtitle
+            .clone()
+            .or_else(|| (core != entry.jp).then(|| core.to_owned()));
         Some((jp, spans, subtitle))
     }
 
@@ -314,8 +364,8 @@ pub(crate) fn resolve_ruby_glow(body_color: [f32; 4], shadow: TextNodeShadow) ->
     }
 }
 
-/// Secondary Chinese subtitle color + halo paired with the active scene polarity.
-pub(crate) fn resolve_cn_subtitle_style(body_color: [f32; 4]) -> ([f32; 4], TextGlow) {
+/// Secondary translated subtitle color + halo paired with the active scene polarity.
+pub(crate) fn resolve_subtitle_style(body_color: [f32; 4]) -> ([f32; 4], TextGlow) {
     if relative_luminance(body_color) < 0.5 {
         // Light ADV box: Warm Slate Charcoal #3B4252 + crisp white halo
         (
@@ -377,51 +427,188 @@ pub(crate) fn deoverlap_ruby_runs(runs: &mut [(String, f32, f32, f32)]) {
     }
 }
 
-/// Wrap secondary Chinese subtitle text cleanly within `max_width` pixels,
-/// honoring basic CJK kinsoku line-start punctuation.
+fn measure_subtitle_char(ch: char, font_size: f32) -> f32 {
+    if crate::snapshot::has_session_font() {
+        let advance = crate::snapshot::glyph_advance(ch, font_size, 100.0);
+        if advance.is_finite() && advance > 0.0 {
+            return advance;
+        }
+    }
+    if ch == ' ' || ch == '\t' {
+        font_size * 0.28
+    } else if matches!(
+        ch,
+        'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' | '`'
+    ) {
+        font_size * 0.30
+    } else if matches!(ch, 'W' | 'M' | 'm' | 'w' | '@' | '%' | '&') {
+        font_size * 0.78
+    } else if ch.is_ascii() || ('\u{00A0}'..='\u{04FF}').contains(&ch) {
+        font_size * 0.54
+    } else {
+        font_size
+    }
+}
+
+fn is_cjk_breakable_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3000..=0x303F // CJK symbols and punctuation
+            | 0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF01..=0xFF60 // Fullwidth forms
+            | 0x2014 | 0x2026 // Em-dash & ellipsis
+    )
+}
+
+fn is_kinsoku_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '！'
+            | '？'
+            | '…'
+            | '」'
+            | '』'
+            | '）'
+            | '》'
+            | '】'
+            | '：'
+            | '；'
+            | '—'
+            | '～'
+            | '.'
+            | ','
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | ')'
+            | ']'
+    )
+}
+
+/// Wrap secondary subtitle text (English/Latin, CJK, or mixed scripts) cleanly
+/// within `max_width` pixels:
+/// - Keeps Latin/Cyrillic/Greek words intact (never splits English words mid-word
+///   unless a single unspaced word exceeds `max_width`).
+/// - Drops leading whitespace on newly wrapped lines.
+/// - Allows character-level breaks for CJK while honoring kinsoku line-start
+///   punctuation.
+/// - Measures actual proportional glyph advances when a font session is active.
 pub(crate) fn wrap_subtitle_text(text: &str, max_width: f32, font_size: f32) -> (String, usize) {
     let max_width = max_width.max(font_size * 4.0);
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut line_width = 0.0f32;
-    let mut lines = 1usize;
-    let chars: Vec<char> = text.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch == '\n' {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut total_lines = 0usize;
+
+    for (para_idx, paragraph) in text.split('\n').enumerate() {
+        if para_idx > 0 {
             out.push('\n');
-            line_width = 0.0;
-            lines += 1;
-            continue;
         }
-        let w = if ch.is_ascii() {
-            if ch.is_ascii_whitespace() {
-                font_size * 0.35
-            } else {
-                font_size * 0.55
+        let mut line_width = 0.0f32;
+        total_lines += 1;
+
+        let chars: Vec<char> = paragraph.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            // Whitespace run: collapse into space on current line, skip at start of wrapped line.
+            if ch == ' ' || ch == '\t' {
+                let w = measure_subtitle_char(' ', font_size);
+                if line_width > 0.0 {
+                    // Look ahead to see if the next token fits; if not, omit trailing space before break.
+                    let mut next = i + 1;
+                    while next < chars.len() && (chars[next] == ' ' || chars[next] == '\t') {
+                        next += 1;
+                    }
+                    if next < chars.len() {
+                        let next_end = next_token_end(&chars, next);
+                        let next_w: f32 = chars[next..next_end]
+                            .iter()
+                            .map(|&c| measure_subtitle_char(c, font_size))
+                            .sum();
+                        if line_width + w + next_w > max_width {
+                            out.push('\n');
+                            line_width = 0.0;
+                            total_lines += 1;
+                            i = next;
+                            continue;
+                        }
+                        out.push(' ');
+                        line_width += w;
+                    }
+                }
+                i += 1;
+                continue;
             }
-        } else {
-            font_size
-        };
-        let is_kinsoku_start = matches!(
-            ch,
-            '，' | '。' | '、' | '！' | '？' | '…' | '」' | '』' | '）' | '：' | '；' | '—' | '～' | '.' | ',' | '!' | '?'
-        );
-        if line_width > 0.0 && line_width + w > max_width && !is_kinsoku_start {
-            // Avoid stranding an opening bracket at end of line
-            out.push('\n');
-            line_width = 0.0;
-            lines += 1;
-        } else if line_width > 0.0
-            && line_width + w > max_width + font_size * 1.1
-            && i + 1 < chars.len()
-        {
-            out.push('\n');
-            line_width = 0.0;
-            lines += 1;
+
+            let tok_end = next_token_end(&chars, i);
+            let token = &chars[i..tok_end];
+            let tok_w: f32 = token
+                .iter()
+                .map(|&c| measure_subtitle_char(c, font_size))
+                .sum();
+            let single_kinsoku = token.len() == 1 && is_kinsoku_line_start(token[0]);
+
+            if line_width > 0.0 && line_width + tok_w > max_width {
+                if !single_kinsoku || line_width + tok_w > max_width + font_size * 1.1 {
+                    // Trim any trailing ASCII space before inserting wrap newline.
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push('\n');
+                    line_width = 0.0;
+                    total_lines += 1;
+                }
+            }
+
+            if line_width == 0.0 && tok_w > max_width && token.len() > 1 {
+                // Overlong single unspaced word: fall back to character wrapping.
+                for &c in token {
+                    let cw = measure_subtitle_char(c, font_size);
+                    if line_width > 0.0 && line_width + cw > max_width {
+                        out.push('\n');
+                        line_width = 0.0;
+                        total_lines += 1;
+                    }
+                    out.push(c);
+                    line_width += cw;
+                }
+            } else {
+                for &c in token {
+                    out.push(c);
+                }
+                line_width += tok_w;
+            }
+            i = tok_end;
         }
-        out.push(ch);
-        line_width += w;
     }
-    (out, lines)
+
+    (out, total_lines.max(1))
+}
+
+fn next_token_end(chars: &[char], start: usize) -> usize {
+    if is_cjk_breakable_char(chars[start]) {
+        return start + 1;
+    }
+    let mut end = start + 1;
+    while end < chars.len() {
+        let c = chars[end];
+        if c == ' ' || c == '\t' || is_cjk_breakable_char(c) {
+            break;
+        }
+        // Allow optional break right after a hyphen inside a compound word (e.g. "well-known")
+        if chars[end - 1] == '-' && end > start + 1 {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 /// Unified text overlay run consumed identically by the Metal GPU presenter
@@ -476,8 +663,8 @@ pub(crate) fn slice_revealed_subtitle(wrapped: &str, progress: f32) -> Option<St
     (!out.is_empty()).then_some(out)
 }
 
-/// Compute the secondary Chinese subtitle run for an active message surface in
-/// `BilingualMode::Bilingual` (in logical game coordinates).
+/// Compute the secondary translated subtitle run for an active message surface
+/// in `BilingualMode::Bilingual` (in logical game coordinates).
 pub(crate) fn build_bilingual_subtitle_run(
     api: &crate::RuntimeTraceApi,
     node: &crate::text::RuntimeTextNode,
@@ -490,10 +677,10 @@ pub(crate) fn build_bilingual_subtitle_run(
     }
     let surface_id = node.target_surface?;
     let page = api.message_pages.get(&surface_id)?;
-    let cn = page.active_cn_subtitle.as_deref().filter(|s| !s.is_empty())?;
+    let subtitle = page.active_subtitle.as_deref().filter(|s| !s.is_empty())?;
     let surface = api.graph_surfaces.get(&surface_id)?;
 
-    // Synchronize Chinese subtitle typewriter reveal with the primary Japanese text.
+    // Synchronize secondary subtitle typewriter reveal with the primary Japanese text.
     let reveal_progress = if api.text_runtime.is_animating()
         && api
             .text_runtime
@@ -509,61 +696,78 @@ pub(crate) fn build_bilingual_subtitle_run(
 
     let box_width = (surface.valid_right - surface.valid_left + 1).max(320) as f32;
     let box_height = (surface.valid_bottom - surface.valid_top + 1).max(80) as f32;
-    let (cn_color, cn_glow) = resolve_cn_subtitle_style(text_color);
+    let (sub_color, sub_glow) = resolve_subtitle_style(text_color);
     let size = node.size.max(12.0);
     let y = parent.1 + node.y + layout.body_y_offset;
 
     if box_height <= 350.0 {
-        // ADV message box: place Chinese cleanly beneath the Japanese lines.
-        // Use the full wrapped page line count so CN stays steady during reveal.
+        // ADV message box: place secondary subtitle (EN/SC/TC/etc.) cleanly
+        // beneath the Japanese lines. Use the full wrapped page line count so
+        // the subtitle stays steady during typewriter reveal, and step down
+        // font size smoothly when longer translations (e.g. English) wrap to
+        // multiple lines.
         let jp_lines = page
             .wrapped_line_count
             .max(node.text.split('\n').count())
             .max(1) as f32;
         let jp_bottom = y + (jp_lines - 1.0) * layout.line_height + size;
         let box_bottom = parent.1 + surface.valid_bottom as f32 + 1.0;
-        let mut cn_size = (size * 0.76).clamp(18.0, 22.0);
-        let mut cn_line_height = (cn_size * 1.24).round();
-        let mut gap = if jp_lines <= 1.0 { 12.0 } else { 8.0 };
-        let (mut wrapped_cn, mut cn_lines) = wrap_subtitle_text(cn, box_width, cn_size);
-        if jp_bottom + gap + cn_lines as f32 * cn_line_height > box_bottom + 4.0 {
-            cn_size = 19.0;
-            cn_line_height = 23.0;
-            gap = 5.0;
-            let res = wrap_subtitle_text(cn, box_width, cn_size);
-            wrapped_cn = res.0;
-            cn_lines = res.1;
+        let base_size = (size * 0.76).clamp(18.0, 22.0);
+        let initial_gap = if jp_lines <= 1.0 { 12.0 } else { 8.0 };
+        let candidates = [
+            (base_size, (base_size * 1.24).round(), initial_gap),
+            (19.0, 23.0, 5.0),
+            (17.5, 21.0, 4.0),
+            (16.0, 19.5, 3.0),
+            (14.5, 18.0, 2.0),
+        ];
+        let mut chosen = (String::new(), 1usize, base_size, (base_size * 1.24).round(), initial_gap);
+        for &(cand_size, cand_lh, cand_gap) in &candidates {
+            let (wrapped, lines) = wrap_subtitle_text(subtitle, box_width, cand_size);
+            chosen = (wrapped, lines, cand_size, cand_lh, cand_gap);
+            if jp_bottom + cand_gap + lines as f32 * cand_lh <= box_bottom + 6.0 {
+                break;
+            }
         }
-        let cn_y = (jp_bottom + gap)
-            .min((box_bottom + 4.0 - cn_lines as f32 * cn_line_height).max(jp_bottom + 2.0));
-        let revealed_cn = slice_revealed_subtitle(&wrapped_cn, reveal_progress)?;
+        let (wrapped_sub, sub_lines, sub_size, sub_line_height, gap) = chosen;
+        let sub_y = (jp_bottom + gap)
+            .min((box_bottom + 6.0 - sub_lines as f32 * sub_line_height).max(jp_bottom + 2.0));
+        let revealed_sub = slice_revealed_subtitle(&wrapped_sub, reveal_progress)?;
         Some(OverlayTextRun {
-            text: revealed_cn,
+            text: revealed_sub,
             x: parent.0 + surface.valid_left as f32,
-            y: cn_y,
-            size: cn_size,
-            line_height: Some(cn_line_height),
-            color: cn_color,
-            glow: Some(cn_glow),
+            y: sub_y,
+            size: sub_size,
+            line_height: Some(sub_line_height),
+            color: sub_color,
+            glow: Some(sub_glow),
             clip: None,
             surface_z: node.z,
         })
     } else {
         // Full-screen NVL narration: keep the poetic JP page clean and
-        // pin the active line's Chinese translation in a calm footer band.
-        let cn_size = 21.5;
-        let cn_line_height = 27.0;
-        let (wrapped_cn, cn_lines) = wrap_subtitle_text(cn, 920.0, cn_size);
-        let cn_y = (896.0 - cn_lines as f32 * cn_line_height).max(800.0);
-        let revealed_cn = slice_revealed_subtitle(&wrapped_cn, reveal_progress)?;
+        // pin the active line's translation in a calm footer band, stepping
+        // down font size smoothly for multi-line English translations.
+        let candidates = [(21.5, 27.0), (19.0, 24.0), (17.0, 21.5), (15.5, 19.5)];
+        let mut chosen = (String::new(), 1usize, 21.5, 27.0);
+        for &(cand_size, cand_lh) in &candidates {
+            let (wrapped, lines) = wrap_subtitle_text(subtitle, 920.0, cand_size);
+            chosen = (wrapped, lines, cand_size, cand_lh);
+            if lines as f32 * cand_lh <= 108.0 {
+                break;
+            }
+        }
+        let (wrapped_sub, sub_lines, sub_size, sub_line_height) = chosen;
+        let sub_y = (896.0 - sub_lines as f32 * sub_line_height).max(784.0);
+        let revealed_sub = slice_revealed_subtitle(&wrapped_sub, reveal_progress)?;
         Some(OverlayTextRun {
-            text: revealed_cn,
+            text: revealed_sub,
             x: 180.0,
-            y: cn_y,
-            size: cn_size,
-            line_height: Some(cn_line_height),
-            color: cn_color,
-            glow: Some(cn_glow),
+            y: sub_y,
+            size: sub_size,
+            line_height: Some(sub_line_height),
+            color: sub_color,
+            glow: Some(sub_glow),
             clip: None,
             surface_z: node.z,
         })
@@ -743,13 +947,21 @@ pub(crate) fn collect_choice_banner_overlay_runs(
                     surface_z: surface.z,
                 });
             }
-            if api.bilingual_mode == BilingualMode::Bilingual && !choice.cn.is_empty() {
+            if api.bilingual_mode == BilingualMode::Bilingual && !choice.subtitle.is_empty() {
+                let (wrapped_choice, choice_lines) =
+                    wrap_subtitle_text(&choice.subtitle, 600.0, 21.0);
+                let (final_choice, choice_size, choice_lh) = if choice_lines > 1 {
+                    let (w, _) = wrap_subtitle_text(&choice.subtitle, 600.0, 18.0);
+                    (w, 18.0, Some(22.0))
+                } else {
+                    (wrapped_choice, 21.0, None)
+                };
                 out.push(OverlayTextRun {
-                    text: choice.cn.clone(),
+                    text: final_choice,
                     x: text_x,
                     y: iy + 63.0,
-                    size: 21.0,
-                    line_height: None,
+                    size: choice_size,
+                    line_height: choice_lh,
                     color: [248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, opacity * 0.96],
                     glow: Some(dark_halo),
                     clip: None,
@@ -791,7 +1003,7 @@ C\t1-1_0715_01-2\tそんなこと出来ない\t5:7=でき\t我做不到那种事
 
         assert_eq!(dict.lookup_speaker("由岐").unwrap()[0].reading, "ゆき");
         let choice = dict.lookup_choice("data02xxx.arc:1-1_0715_01-2").unwrap();
-        assert_eq!(choice.cn, "我做不到那种事");
+        assert_eq!(choice.subtitle, "我做不到那种事");
         assert_eq!(choice.ruby_spans[0].reading, "でき");
     }
 
@@ -872,17 +1084,17 @@ C\t1-1_0715_01-2\tそんなこと出来ない\t5:7=でき\t我做不到那种事
         assert_eq!(
             api.message_pages
                 .get(&surface_id)
-                .and_then(|p| p.active_cn_subtitle.as_deref()),
+                .and_then(|p| p.active_subtitle.as_deref()),
             Some("你好世界")
         );
 
-        // Cycle to JapaneseRuby: JP + ruby stay, CN subtitle turns off.
+        // Cycle to JapaneseRuby: JP + ruby stay, secondary subtitle turns off.
         assert_eq!(api.cycle_bilingual_mode(), BilingualMode::JapaneseRuby);
         assert_eq!(api.text_nodes[&node_id].text, "こんにちは世界");
         assert_eq!(api.text_nodes[&node_id].ruby_spans.len(), 1);
-        assert!(api.message_pages[&surface_id].active_cn_subtitle.is_none());
+        assert!(api.message_pages[&surface_id].active_subtitle.is_none());
 
-        // Cycle to Original: restores original Chinese with no auto-ruby.
+        // Cycle to Original: restores original script with no auto-ruby.
         assert_eq!(api.cycle_bilingual_mode(), BilingualMode::Original);
         assert_eq!(api.text_nodes[&node_id].text, "你好世界");
         assert!(api.text_nodes[&node_id].ruby_spans.is_empty());
@@ -892,7 +1104,7 @@ C\t1-1_0715_01-2\tそんなこと出来ない\t5:7=でき\t我做不到那种事
         assert_eq!(api.text_nodes[&node_id].text, "こんにちは世界");
         assert_eq!(
             api.message_pages[&surface_id]
-                .active_cn_subtitle
+                .active_subtitle
                 .as_deref(),
             Some("你好世界")
         );
@@ -950,5 +1162,41 @@ C\t1-1_0715_01-2\tそんなこと出来ない\t5:7=でき\t我做不到那种事
         assert_eq!(runs_full[0].0, "さんこう");
         // Final X must be identical between partial and full reveal (zero horizontal jitter).
         assert!((runs_half[0].1 - runs_full[0].1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn english_subtitle_wraps_at_word_boundaries_without_splitting_words() {
+        let en = "I couldn't believe what I was seeing under the bright blue sky this afternoon.";
+        let (wrapped, lines) = wrap_subtitle_text(en, 360.0, 20.0);
+        assert!(lines >= 2, "expected multi-line wrap, got: {wrapped:?}");
+        for line in wrapped.split('\n') {
+            assert!(!line.starts_with(' '), "wrapped line must not start with space: {line:?}");
+            assert!(!line.ends_with(' '), "wrapped line must not end with space: {line:?}");
+        }
+        // Every English word must remain completely intact across wraps.
+        let orig_words: Vec<&str> = en.split_whitespace().collect();
+        let wrapped_words: Vec<&str> = wrapped.split_whitespace().collect();
+        assert_eq!(orig_words, wrapped_words);
+    }
+
+    #[test]
+    fn parses_bidirectional_five_and_six_column_tsv_entries() {
+        let tsv = "\
+L\t気が付くと\t気が付くと\t0:1=き;2:3=つ\tWhen I came to my senses
+P\t1-1_0710_dream\t気が付くと\t気が付くと\t0:1=き;2:3=つ\tWhen I woke up in the dream
+";
+        let dict = BilingualDictionary::parse_tsv(tsv);
+        let (jp, spans, sub) = dict
+            .lookup_line(Some("1-1_0712_other"), "気が付くと")
+            .expect("global 5-column JP->EN entry");
+        assert_eq!(jp, "気が付くと");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(sub.as_deref(), Some("When I came to my senses"));
+
+        let (scoped_jp, _, scoped_sub) = dict
+            .lookup_line(Some("1-1_0710_dream"), "気が付くと")
+            .expect("scoped 6-column JP->EN entry");
+        assert_eq!(scoped_jp, "気が付くと");
+        assert_eq!(scoped_sub.as_deref(), Some("When I woke up in the dream"));
     }
 }

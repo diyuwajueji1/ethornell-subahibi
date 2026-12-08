@@ -20,6 +20,24 @@ pub(crate) fn is_subahibi_game_id(game_id: &str) -> bool {
     game_id.to_ascii_lowercase().starts_with("subarashikihibi")
 }
 
+/// Read optional `[display] font` from `<game_root>/config.toml` before VM
+/// bootstrap so font selection honors user preferences without requiring
+/// environment variables.
+pub(crate) fn configured_display_font(game_root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(game_root.join(CONFIG_FILE)).ok()?;
+    let doc = text
+        .trim_start_matches('\u{feff}')
+        .parse::<toml_edit::DocumentMut>()
+        .ok()?;
+    let font = doc
+        .get("display")?
+        .as_table_like()?
+        .get("font")?
+        .as_str()?
+        .trim();
+    (!font.is_empty()).then(|| font.to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AppSettings {
     pub(crate) is_subahibi: bool,
@@ -28,6 +46,7 @@ pub(crate) struct AppSettings {
     pub(crate) dialogue_scale: f32,
     pub(crate) edge_to_edge: bool,
     pub(crate) retina_window_text: bool,
+    pub(crate) font: Option<String>,
     pub(crate) no_space_skip: bool,
     pub(crate) portable: Option<bool>,
     pub(crate) bilingual_dict_path: Option<PathBuf>,
@@ -45,6 +64,7 @@ impl AppSettings {
             dialogue_scale: if is_subahibi { 0.85 } else { 1.0 },
             edge_to_edge: is_macos,
             retina_window_text: is_macos,
+            font: None,
             no_space_skip: is_subahibi,
             portable: if is_subahibi { Some(true) } else { None },
             bilingual_dict_path: None,
@@ -93,6 +113,11 @@ impl AppSettings {
             }
             if let Some(v) = display.get("retina_window_text").and_then(|v| v.as_bool()) {
                 self.retina_window_text = v;
+            }
+            if let Some(font) = display.get("font").and_then(|v| v.as_str()).map(str::trim) {
+                if !font.is_empty() {
+                    self.font = Some(font.to_owned());
+                }
             }
         }
 
@@ -240,6 +265,7 @@ nls = "cp932"
 dialogue_scale = 0.90
 edge_to_edge = false
 retina_window_text = true
+font = "Hiragino Mincho ProN"
 
 [input]
 no_space_skip = false
@@ -257,6 +283,7 @@ ruby_color = "#225588"
         assert!((s.dialogue_scale - 0.90).abs() < 1e-6);
         assert!(!s.edge_to_edge);
         assert!(s.retina_window_text);
+        assert_eq!(s.font.as_deref(), Some("Hiragino Mincho ProN"));
         assert!(!s.no_space_skip);
         assert_eq!(s.portable, Some(false));
         assert_eq!(

@@ -174,7 +174,7 @@ pub(crate) struct MessagePage {
     /// rebuild the current page cleanly without losing text or ruby.
     raw_segments: Vec<(String, Option<&'static encoding_rs::Encoding>, bool)>,
     /// Active secondary Chinese subtitle when in `BilingualMode::Bilingual`.
-    pub(crate) active_cn_subtitle: Option<String>,
+    pub(crate) active_subtitle: Option<String>,
     /// Number of wrapped visual lines in the full page so the bilingual CN
     /// subtitle stays vertically steady during typewriter reveal.
     pub(crate) wrapped_line_count: usize,
@@ -1294,8 +1294,8 @@ impl RuntimeTraceApi {
             self.message_pages.get(&window).map_or(1.0, |page| page.font_scale)
         };
         state.font_size = (state.font_size * font_scale).max(1.0);
-        let (next, next_cn_subtitle, next_auto_ruby) = self.parse_message_segment(text, encoding);
-        let (page_chars, markup, mut raw_segments, prev_cn_subtitle, prev_auto_ruby) =
+        let (next, next_subtitle, next_auto_ruby) = self.parse_message_segment(text, encoding);
+        let (page_chars, markup, mut raw_segments, prev_subtitle, prev_auto_ruby) =
             match self.message_pages.get(&window) {
                 Some(page) => {
                     // window_text_state measured the room from the cursor; the
@@ -1308,14 +1308,14 @@ impl RuntimeTraceApi {
                         page.markup.text.chars().count(),
                         append_message_markup(&page.markup, next),
                         page.raw_segments.clone(),
-                        page.active_cn_subtitle.clone(),
+                        page.active_subtitle.clone(),
                         page.bilingual_auto_ruby,
                     )
                 }
                 None => (0, next, Vec::new(), None, false),
             };
         raw_segments.push((text.to_owned(), encoding, dialogue));
-        let active_cn_subtitle = next_cn_subtitle.or(prev_cn_subtitle);
+        let active_subtitle = next_subtitle.or(prev_subtitle);
         let bilingual_auto_ruby = next_auto_ruby || prev_auto_ruby;
         if bilingual_auto_ruby {
             let ruby_h = (state.font_size * 0.44).clamp(11.5, 14.0);
@@ -1345,7 +1345,7 @@ impl RuntimeTraceApi {
                 markup,
                 line_offsets,
                 raw_segments,
-                active_cn_subtitle,
+                active_subtitle,
                 wrapped_line_count,
                 bilingual_auto_ruby,
             },
@@ -1377,13 +1377,13 @@ impl RuntimeTraceApi {
             state.y = old_page.origin_y;
             state.font_size = (state.font_size * old_page.font_scale).max(1.0);
             let mut combined = ParsedMessageMarkup::default();
-            let mut active_cn_subtitle = None;
+            let mut active_subtitle = None;
             let mut bilingual_auto_ruby = false;
             for (seg_text, seg_enc, _) in &old_page.raw_segments {
-                let (seg_parsed, seg_cn, seg_ruby) = self.parse_message_segment(seg_text, *seg_enc);
+                let (seg_parsed, seg_sub, seg_ruby) = self.parse_message_segment(seg_text, *seg_enc);
                 combined = append_message_markup(&combined, seg_parsed);
-                if seg_cn.is_some() {
-                    active_cn_subtitle = seg_cn;
+                if seg_sub.is_some() {
+                    active_subtitle = seg_sub;
                 }
                 bilingual_auto_ruby |= seg_ruby;
             }
@@ -1403,7 +1403,7 @@ impl RuntimeTraceApi {
                     markup: combined,
                     line_offsets,
                     raw_segments: old_page.raw_segments,
-                    active_cn_subtitle,
+                    active_subtitle,
                     wrapped_line_count,
                     bilingual_auto_ruby,
                 },

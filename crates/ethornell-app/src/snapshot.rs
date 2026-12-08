@@ -68,15 +68,31 @@ pub(crate) fn load_default_font() -> Result<FontArc> {
     )
 }
 
-/// Desktop selection: explicit fonts, then a usable game-folder font, then
-/// BGI's default text face if it is installed, then any system font. The
-/// chosen face is shared by GPU text, bitmap text and metrics.
-pub(crate) fn load_game_font(root: &Path, gbk: bool) -> Result<FontArc> {
+/// Desktop selection: explicit fonts (CLI/config), then a usable game-folder
+/// font (partial script coverage is allowed because multi-script system
+/// fallback fills any missing glyphs), then BGI's default text face if
+/// installed, then any system CJK font. Shared by GPU text, CPU snapshots,
+/// and text metrics.
+pub(crate) fn load_game_font(root: &Path, prefer_sc: bool) -> Result<FontArc> {
+    load_game_font_with_preference(root, prefer_sc, None)
+}
+
+pub(crate) fn load_game_font_with_preference(
+    root: &Path,
+    prefer_sc: bool,
+    configured_font: Option<&str>,
+) -> Result<FontArc> {
     if let Some(font) = SESSION_FONT.with(|session| session.borrow().clone()) {
         return Ok(font);
     }
     if let Some(path) = std::env::var_os("ETHORNELL_SNAPSHOT_FONT") {
         return ethornell_render::FontProvider::load_file(path, 0);
+    }
+    if let Some(spec) = configured_font.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(font) = load_configured_font(root, spec) {
+            return Ok(font);
+        }
+        tracing::warn!(font = spec, "configured [display] font not found; falling back to game/system font");
     }
     if let Some(path) = std::env::var_os("ETHORNELL_FONT") {
         match ethornell_render::FontProvider::load_file(&path, 0) {
@@ -84,14 +100,43 @@ pub(crate) fn load_game_font(root: &Path, gbk: bool) -> Result<FontArc> {
             Err(error) => tracing::warn!(?path, %error, "explicit text font unusable; trying game and system fonts"),
         }
     }
-    let required = if gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
-    if let Some(font) = super::game_font::load(root, required, false) {
+    let required = if prefer_sc { "A日本語中文简体繁體" } else { "A日本語中文" };
+    // Allow partial script coverage so users can drop any preferred Latin, JP,
+    // SC, or TC font into the game directory without manually merging fonts;
+    // the multi-script FontFallback fills any missing characters automatically.
+    if let Some(font) = super::game_font::load(root, required, true) {
         return Ok(font);
     }
     ethornell_render::FontProvider::load_system_for_text_preferring(
         &[crate::native_user::STOCK_FONT_FACES[0]],
         required,
     )
+}
+
+fn load_configured_font(root: &Path, spec: &str) -> Option<FontArc> {
+    let candidate = Path::new(spec);
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    if path.is_file() {
+        match ethornell_render::FontProvider::load_file(&path, 0) {
+            Ok(font) => {
+                tracing::info!(path = %path.display(), "loaded configured [display] font file");
+                return Some(font);
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "failed to parse configured font file");
+            }
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(font) = ethornell_render::FontFallback::load_named_system_font(spec) {
+        tracing::info!(font = spec, "loaded configured system font via CoreText");
+        return Some(font);
+    }
+    ethornell_render::FontProvider::load_system_family_exact(spec, "A")
 }
 
 /// The snapshot font when one is named, else the text font: the file
@@ -131,7 +176,10 @@ pub(crate) fn enter_font_session(font: &FontArc) -> FontSessionGuard {
     enter_font_session_with_fallback(font, None)
 }
 
-fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallback>) -> FontSessionGuard {
+pub(crate) fn enter_font_session_with_fallback(
+    font: &FontArc,
+    fallback: Option<FontFallback>,
+) -> FontSessionGuard {
     FontSessionGuard {
         previous: SESSION_FONT.with(|s| s.replace(Some(font.clone()))),
         previous_fallback: SESSION_FONT_FALLBACK.with(|s| s.replace(fallback)),
@@ -139,6 +187,14 @@ fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallbac
         previous_error: take_raster_error(),
         _not_send: std::marker::PhantomData,
     }
+}
+
+pub(crate) fn active_font_fallback() -> Option<FontFallback> {
+    SESSION_FONT_FALLBACK.with(|current| current.borrow().clone())
+}
+
+pub(crate) fn has_session_font() -> bool {
+    SESSION_FONT.with(|session| session.borrow().is_some())
 }
 
 #[cfg(test)]

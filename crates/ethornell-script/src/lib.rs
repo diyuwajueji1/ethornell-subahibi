@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub mod bcs;
 pub mod calls;
 pub mod decompile;
+pub mod encoding_detect;
 pub mod native_abi;
 pub mod native_contract_reference;
 pub mod vm_opcode;

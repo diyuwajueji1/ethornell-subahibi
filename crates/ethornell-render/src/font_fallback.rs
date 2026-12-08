@@ -34,7 +34,6 @@ impl ResolvedGlyph<'_> {
 }
 
 impl FontFallback {
-    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn new(
         strict: bool,
         find_face: impl Fn(char) -> Option<FontArc> + Send + Sync + 'static,
@@ -46,18 +45,51 @@ impl FontFallback {
         })))
     }
 
+    /// Universal multi-script system font fallback:
+    /// - On macOS & iOS: uses Apple CoreText (`CTFontCreateForString`) to resolve
+    ///   missing glyphs across Japanese, Simplified/Traditional Chinese, English/Latin,
+    ///   Korean, Cyrillic, Greek, and symbols automatically.
+    /// - On other desktop OSes: lazily probes system font candidates for a face
+    ///   covering the missing codepoint.
+    pub fn system(prefer_sc: bool, strict: bool) -> Self {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let faces = Mutex::new(HashMap::new());
+            Self::new(strict, move |ch| {
+                let mut faces = faces.lock().ok()?;
+                crate::apple_font::fallback_face(prefer_sc, ch, &mut faces)
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let _ = prefer_sc;
+            let loaded: Mutex<Vec<FontArc>> = Mutex::new(Vec::new());
+            Self::new(strict, move |ch| {
+                let mut cache = loaded.lock().ok()?;
+                if let Some(face) = cache.iter().find(|f| f.glyph_id(ch).0 != 0) {
+                    return Some(face.clone());
+                }
+                let sample = ch.to_string();
+                let face = FontProvider::load_system_for_text(&sample).ok()?;
+                cache.push(face.clone());
+                Some(face)
+            })
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn load_named_system_font(name: &str) -> Option<FontArc> {
+        crate::apple_font::load_named_exact(name)
+    }
+
     #[cfg(target_os = "ios")]
     pub fn ios(gbk: bool, strict: bool) -> Self {
-        let faces = Mutex::new(HashMap::new());
-        Self::new(strict, move |ch| {
-            let mut faces = faces.lock().ok()?;
-            crate::ios_font::fallback_face(gbk, ch, &mut faces)
-        })
+        Self::system(gbk, strict)
     }
 
     #[cfg(target_os = "ios")]
     pub fn ios_primary(gbk: bool) -> Result<FontArc> {
-        crate::ios_font::load_primary(crate::ios_font::preferred_family(gbk))
+        crate::apple_font::load_primary(crate::apple_font::preferred_family(gbk))
             .or_else(|| FontProvider::load_system_cjk_font().ok())
             .ok_or_else(|| EthornellError::Other("could not load an iOS system font".into()))
     }
@@ -211,5 +243,17 @@ mod tests {
                 .require_coverage(&font, &character.to_string())
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_coretext_fallback_covers_english_jp_sc_tc_korean_and_cyrillic() {
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let empty_primary = without_cmap(&font);
+        let fallback = FontFallback::system(false, true);
+        let sample = "Hello, world! café — 日本語の漢字と仮名 简体中文种癡 繁體中文這也是理所當然 한국어 Привет Ω";
+        fallback
+            .require_coverage(&empty_primary, sample)
+            .expect("macOS CoreText fallback must cover all multilingual scripts");
     }
 }

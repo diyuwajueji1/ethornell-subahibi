@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""Generate a bilingual JP (full-kanji furigana) + CN lookup TSV for ethornell-subahibi.
+"""Generate a bilingual JP (full-kanji furigana) + translated lookup TSV for ethornell-subahibi.
 
-Requires your own legally obtained Japanese original and Chinese-patched game
+Works with any translated game directory (English, Simplified Chinese,
+Traditional Chinese, etc.) and automatically detects script encodings
+(Shift-JIS, GBK, Big5, Windows-1252, UTF-8 with or without BOM) — no script
+encoding conversion needed!
+
+Requires your own legally obtained Japanese original and translated game
 directories (specifically their `data01*.arc` scenario archives) plus a built
 `ethornell` binary for exact BCS disassembly alignment.
 
@@ -9,7 +14,15 @@ Usage:
   uv run --with fugashi --with unidic-lite --with pykakasi \
     python3 tools/build_bilingual_dict.py \
       --jp-game /path/to/Subahibi_JP \
-      --cn-game /path/to/Subahibi_CN \
+      --tl-game /path/to/Subahibi_EN_or_CN \
+      --ethornell ./target/release/ethornell \
+      --out ./subahibi_bilingual.tsv
+
+Or for pure Japanese with full-kanji furigana only:
+  uv run --with fugashi --with unidic-lite --with pykakasi \
+    python3 tools/build_bilingual_dict.py \
+      --jp-game /path/to/Subahibi_JP \
+      --jp-only \
       --ethornell ./target/release/ethornell \
       --out ./subahibi_bilingual.tsv
 
@@ -18,8 +31,8 @@ Optional:
       JSON mapping phrase -> [[sub_surface, reading_or_null], ...] for character
       name or special term readings (e.g. {"水上由岐": [["水上","みなかみ"],["由岐","ゆき"]]}).
   --choices-tsv path/to/choices.tsv
-      Optional TSV of `choice_resource<TAB>jp_text<TAB>cn_text` for untranslated
-      choice banner images.
+      Optional TSV of `choice_resource<TAB>jp_text<TAB>translated_text` for
+      untranslated choice banner images.
 """
 
 import argparse
@@ -258,19 +271,36 @@ def disasm_strings(ethornell_bin: str, path: str, encoding: str) -> dict[int, st
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build JP-primary bilingual + full-kanji furigana TSV.")
+    ap = argparse.ArgumentParser(
+        description="Build JP-primary bilingual (EN/SC/TC/etc.) + full-kanji furigana TSV."
+    )
     ap.add_argument("--jp-game", required=True, help="Path to Japanese original game directory")
-    ap.add_argument("--cn-game", help="Path to Chinese-patched game directory (omit with --jp-only)")
+    ap.add_argument(
+        "--tl-game",
+        "--cn-game",
+        dest="tl_game",
+        help="Path to translated game directory (English/Chinese/etc.; omit with --jp-only)",
+    )
     ap.add_argument("--jp-only", action="store_true", help="Generate full-kanji furigana TSV for a pure Japanese game")
     ap.add_argument("--ethornell", required=True, help="Path to built ethornell CLI binary")
     ap.add_argument("--out", required=True, help="Output TSV path")
-    ap.add_argument("--jp-encoding", default="sjis", help="BCS encoding of JP scripts (default: sjis)")
-    ap.add_argument("--cn-encoding", default="utf8", help="BCS encoding of CN scripts (default: utf8)")
+    ap.add_argument(
+        "--jp-encoding",
+        default="auto",
+        help="BCS encoding of JP scripts: auto, sjis, utf8, ... (default: auto)",
+    )
+    ap.add_argument(
+        "--tl-encoding",
+        "--cn-encoding",
+        dest="tl_encoding",
+        default="auto",
+        help="BCS encoding of translated scripts: auto, utf8, gbk, big5, cp1252, sjis (default: auto)",
+    )
     ap.add_argument("--glossary", help="Optional custom glossary JSON file")
-    ap.add_argument("--choices-tsv", help="Optional choice banner TSV (resource<TAB>jp<TAB>cn)")
+    ap.add_argument("--choices-tsv", help="Optional choice banner TSV (resource<TAB>jp<TAB>translated)")
     args = ap.parse_args()
-    if not args.jp_only and not args.cn_game:
-        ap.error("--cn-game is required unless --jp-only is set")
+    if not args.jp_only and not args.tl_game:
+        ap.error("--tl-game (or --cn-game) is required unless --jp-only is set")
 
     glossary = dict(DEFAULT_GLOSSARY)
     if args.glossary:
@@ -286,7 +316,7 @@ def main() -> None:
         print("Extracting data01*.arc scenario archives...")
         extract_scenario_arcs(args.ethornell, args.jp_game, jp_root)
         if not args.jp_only:
-            extract_scenario_arcs(args.ethornell, args.cn_game, cn_root)
+            extract_scenario_arcs(args.ethornell, args.tl_game, cn_root)
 
         script_pairs: list[tuple[str, str, str | None]] = []
         for arc_dir in sorted(glob.glob(os.path.join(jp_root, "data01*.arc"))):
@@ -305,12 +335,14 @@ def main() -> None:
             jmap = disasm_strings(args.ethornell, jp_p, args.jp_encoding)
             if cn_p is None:
                 return sk, [(s1, s1) for s1 in jmap.values()]
-            cmap = disasm_strings(args.ethornell, cn_p, args.cn_encoding)
+            cmap = disasm_strings(args.ethornell, cn_p, args.tl_encoding)
             return sk, [(s1, cmap[a]) for a, s1 in jmap.items() if a in cmap]
 
         print(f"Disassembling and aligning {len(script_pairs)} scenario script pairs...")
-        cn_to_jp_counts: dict[str, Counter] = defaultdict(Counter)
-        scoped_cn_to_jp: dict[tuple[str, str], str] = {}
+        tl_to_jp_counts: dict[str, Counter] = defaultdict(Counter)
+        scoped_tl_to_jp: dict[tuple[str, str], str] = {}
+        jp_to_tl_counts: dict[str, Counter] = defaultdict(Counter)
+        scoped_jp_to_tl: dict[tuple[str, str], str] = {}
         same_jp_texts: set[str] = set()
         speakers_seen: set[str] = set()
 
@@ -318,8 +350,10 @@ def main() -> None:
             for script_key, aligned in pool.map(align_one, script_pairs):
                 for s1, s2 in aligned:
                     if s1 != s2:
-                        cn_to_jp_counts[s2][s1] += 1
-                        scoped_cn_to_jp[(script_key, s2)] = s1
+                        tl_to_jp_counts[s2][s1] += 1
+                        scoped_tl_to_jp[(script_key, s2)] = s1
+                        jp_to_tl_counts[s1][s2] += 1
+                        scoped_jp_to_tl[(script_key, s1)] = s2
                     elif has_kanji(s1):
                         same_jp_texts.add(s1)
                         if len(s1) <= 12 and not any(c in s1 for c in "「」。、…！？\n"):
@@ -337,8 +371,9 @@ def main() -> None:
                     choice_rows.append((parts[0], parts[1], parts[2]))
 
     unique_jp = set()
-    for cnt in cn_to_jp_counts.values():
+    for cnt in tl_to_jp_counts.values():
         unique_jp.update(cnt.keys())
+    unique_jp.update(jp_to_tl_counts.keys())
     unique_jp.update(same_jp_texts)
     for _, jp_c, _ in choice_rows:
         unique_jp.add(jp_c)
@@ -360,18 +395,35 @@ def main() -> None:
                     covered_kanji += 1
 
     lines_out: list[str] = []
-    for cn_text, cnt in sorted(cn_to_jp_counts.items()):
+    # Forward entries (translated script -> JP primary + furigana; raw script acts as subtitle)
+    for tl_text, cnt in sorted(tl_to_jp_counts.items()):
         best_jp, _ = cnt.most_common(1)[0]
-        lines_out.append(f"L\t{escape_tsv(cn_text)}\t{escape_tsv(best_jp)}\t{ruby_cache[best_jp]}")
+        lines_out.append(f"L\t{escape_tsv(tl_text)}\t{escape_tsv(best_jp)}\t{ruby_cache[best_jp]}")
+    # Reverse bidirectional entries (original JP script -> JP primary + furigana + explicit subtitle)
+    # Allows one universal TSV to power BOTH translated-archive builds (15th TC / EN)
+    # and untouched-JP-archive builds (e.g. HD with external Windows hook wrapper).
+    for jp_text, cnt in sorted(jp_to_tl_counts.items()):
+        if jp_text not in tl_to_jp_counts:
+            best_tl, _ = cnt.most_common(1)[0]
+            lines_out.append(
+                f"L\t{escape_tsv(jp_text)}\t{escape_tsv(jp_text)}\t{ruby_cache[jp_text]}\t{escape_tsv(best_tl)}"
+            )
     for jp in sorted(same_jp_texts):
-        if jp not in cn_to_jp_counts:
+        if jp not in tl_to_jp_counts and jp not in jp_to_tl_counts:
             lines_out.append(f"L\t{escape_tsv(jp)}\t{escape_tsv(jp)}\t{ruby_cache[jp]}")
-    for (script_key, cn_text), jp_text in sorted(scoped_cn_to_jp.items()):
-        best_jp, _ = cn_to_jp_counts[cn_text].most_common(1)[0]
+    for (script_key, tl_text), jp_text in sorted(scoped_tl_to_jp.items()):
+        best_jp, _ = tl_to_jp_counts[tl_text].most_common(1)[0]
         if jp_text != best_jp:
             lines_out.append(
-                f"P\t{script_key}\t{escape_tsv(cn_text)}\t{escape_tsv(jp_text)}\t{ruby_cache[jp_text]}"
+                f"P\t{script_key}\t{escape_tsv(tl_text)}\t{escape_tsv(jp_text)}\t{ruby_cache[jp_text]}"
             )
+    for (script_key, jp_text), tl_text in sorted(scoped_jp_to_tl.items()):
+        if jp_text not in tl_to_jp_counts:
+            best_tl, _ = jp_to_tl_counts[jp_text].most_common(1)[0]
+            if tl_text != best_tl:
+                lines_out.append(
+                    f"P\t{script_key}\t{escape_tsv(jp_text)}\t{escape_tsv(jp_text)}\t{ruby_cache[jp_text]}\t{escape_tsv(tl_text)}"
+                )
     for sp in sorted(speakers_seen):
         spans = annotate_plain(sp, 0, glossary, glossary_keys)
         if spans:

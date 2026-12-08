@@ -593,7 +593,7 @@ impl<'w> Renderer<'w> {
             next_texture_id: 1,
             commands: Vec::new(),
             font,
-            font_fallback: FontFallback::default(),
+            font_fallback: FontFallback::system(false, false),
             virtual_width: 1280.0,
             virtual_height: 720.0,
             surface_suspended: false,
@@ -611,6 +611,12 @@ impl<'w> Renderer<'w> {
         renderer.sync_metal_layer_geometry();
         renderer.surface_config_pending = false;
         Ok(renderer)
+    }
+
+    pub fn set_font_fallback(&mut self, fallback: FontFallback) {
+        self.font_fallback = fallback;
+        self.text_cache.clear();
+        self.present_pending = true;
     }
 
     pub fn set_presentation_scale(&mut self, scale: PresentationScale) {

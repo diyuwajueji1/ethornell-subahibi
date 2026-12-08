@@ -465,6 +465,7 @@ pub fn run(config: AppConfig) -> Result<()> {
     let encoding = GameEncodings::read(config.game_root.path())?
         .with_desktop_override(config.text_encoding)?;
     let manager = encoding.open_game(config.game_root.path())?;
+    let encoding = encoding.resolve_auto(&manager);
     let manager = if config.script.is_none() { manager.for_native_bootstrap(None)? } else { manager };
     tracing::info!(
         archives = manager.archives().archives.len(),
@@ -472,8 +473,14 @@ pub fn run(config: AppConfig) -> Result<()> {
         "archive-backed resource manager ready"
     );
 
-    let font = snapshot::load_game_font(config.game_root.path(), encoding.use_cjk_font())?;
-    let _font_session = snapshot::enter_font_session(&font);
+    let configured_font = app_settings::configured_display_font(config.game_root.path());
+    let font = snapshot::load_game_font_with_preference(
+        config.game_root.path(),
+        encoding.use_cjk_font(),
+        configured_font.as_deref(),
+    )?;
+    let font_fallback = ethornell_render::FontFallback::system(encoding.use_cjk_font(), false);
+    let _font_session = snapshot::enter_font_session_with_fallback(&font, Some(font_fallback));
     let bgm = load_runtime_bgm(&manager);
     let native_root = game_root_path(&manager);
     tracing::info!(

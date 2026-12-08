@@ -104,6 +104,15 @@ pub(super) fn load(root: &Path, required: &str, allow_partial: bool) -> Option<F
             continue;
         };
         remaining -= bytes.len() as u64;
+        // Reject known Shift-JIS-codepoint-hijacked legacy patch fonts (e.g.
+        // SubahibiFont / 素晴字体) that remap Japanese glyphs to Chinese shapes.
+        if ethornell_render::FontProvider::is_hijacked_patch_font_bytes(&bytes, 0) {
+            tracing::warn!(
+                name,
+                "skipping codepoint-hijacked legacy patch font; falling back to system font"
+            );
+            continue;
+        }
         // Match the web's game-folder policy: collection face zero. A host
         // explicitly selecting another face still uses HostConfig instead.
         let Ok(font) = ethornell_render::FontProvider::load_bytes(bytes, 0) else {

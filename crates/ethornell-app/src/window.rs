@@ -63,6 +63,7 @@ struct WindowApp {
     mac_shortcut_keys: BTreeSet<KeyCode>,
     failure: Arc<Mutex<Option<String>>>,
     font: ab_glyph::FontArc,
+    font_fallback: ethornell_render::FontFallback,
 }
 
 /// Logical points of trackpad travel that make one wheel notch.
@@ -1113,6 +1114,7 @@ impl WindowApp {
         }
         let mut renderer =
             pollster::block_on(Renderer::new_with_font(window.clone(), self.font.clone()))?;
+        renderer.set_font_fallback(self.font_fallback.clone());
         if let Some(runtime) = self.runtime.as_mut() {
             #[cfg(all(target_os = "macos", not(feature = "console")))]
             {
@@ -1265,7 +1267,9 @@ pub(super) fn run_window(
     runtime: Option<RuntimeEngine>,
 ) -> Result<()> {
     let font = snapshot::load_default_font()?;
-    let _font_session = snapshot::enter_font_session(&font);
+    let font_fallback = snapshot::active_font_fallback()
+        .unwrap_or_else(|| ethornell_render::FontFallback::system(false, false));
+    let _font_session = snapshot::enter_font_session_with_fallback(&font, Some(font_fallback.clone()));
     let event_loop =
         EventLoop::new().map_err(|err| EthornellError::Other(format!("event loop: {err}")))?;
     let mut audio = AudioSystem::new()?;
@@ -1302,6 +1306,7 @@ pub(super) fn run_window(
         mac_shortcut_keys: BTreeSet::new(),
         failure: failure.clone(),
         font,
+        font_fallback,
     };
     event_loop
         .run_app(app)

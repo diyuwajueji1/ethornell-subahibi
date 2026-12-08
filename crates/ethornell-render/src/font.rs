@@ -59,6 +59,17 @@ impl FontProvider {
             .map_err(|_| EthornellError::Other(format!("invalid font or face index {face_index}")))
     }
 
+    /// Detect known legacy Shift-JIS-codepoint-hijacked translation patch fonts
+    /// (such as `SubahibiFont` / `素晴字体`, which remaps Japanese codepoints to
+    /// Chinese glyphs while disguising its Windows English family name as
+    /// `SimHei`). Selecting one for Unicode rendering produces garbled text.
+    pub fn is_hijacked_patch_font_bytes(bytes: &[u8], face_index: u32) -> bool {
+        let Ok(face) = ttf_parser::Face::parse(bytes, face_index) else {
+            return false;
+        };
+        name_table_is_hijacked(face.names())
+    }
+
     /// Unique missing printable codepoints, in deterministic order. This is a
     /// cmap check, not a guarantee of shaping or of coverage of an entire script.
     pub fn missing_glyphs(font: &FontArc, text: &str) -> Vec<char> {
@@ -89,6 +100,18 @@ impl FontProvider {
     /// or validate their explicit font with require_coverage before bootstrap.
     pub fn load_system_for_text(required_text: &str) -> Result<FontArc> {
         Self::load_system_for_text_preferring(&[], required_text)
+    }
+
+    /// Find an installed system font whose family name matches `family`
+    /// (case-insensitive, any localized name) and covers `required_text`,
+    /// returning `None` rather than substituting an unrelated face.
+    pub fn load_system_family_exact(family: &str, required_text: &str) -> Option<FontArc> {
+        let trimmed = family.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut search = SystemFontSearch::new(required_text);
+        search.first_match(Some(&trimmed.to_lowercase()))
     }
 
     /// Like [`Self::load_system_for_text`], but first takes an installed face
@@ -345,10 +368,19 @@ fn covering_face(
             continue;
         };
         *faces += 1;
+        let name_data = table_location(&tables, b"name")
+            .and_then(|(at, size)| read_at(&mut file, len, at, size as usize));
+        if name_data
+            .as_deref()
+            .and_then(ttf_parser::name::Table::parse)
+            .is_some_and(|table| name_table_is_hijacked(table.names))
+        {
+            continue;
+        }
         if let Some(family) = family {
-            let named = table_location(&tables, b"name")
-                .and_then(|(at, size)| read_at(&mut file, len, at, size as usize))
-                .is_some_and(|data| names_family(&data, family));
+            let named = name_data
+                .as_deref()
+                .is_some_and(|data| names_family(data, family));
             if !named {
                 continue;
             }
@@ -386,6 +418,28 @@ fn table_location(records: &[u8], tag: &[u8; 4]) -> Option<(u64, u64)> {
                 be_u32(&record[12..16]).into(),
             )
         })
+}
+
+fn name_table_is_hijacked(names: ttf_parser::name::Names<'_>) -> bool {
+    names.into_iter().any(|record| {
+        if !matches!(
+            record.name_id,
+            ttf_parser::name_id::FAMILY
+                | ttf_parser::name_id::UNIQUE_ID
+                | ttf_parser::name_id::FULL_NAME
+                | ttf_parser::name_id::POST_SCRIPT_NAME
+        ) {
+            return false;
+        }
+        let decoded = record.to_string().or_else(|| {
+            (record.platform_id == ttf_parser::PlatformId::Macintosh)
+                .then(|| String::from_utf8_lossy(record.name).into_owned())
+        });
+        decoded.is_some_and(|text| {
+            let lower = text.to_lowercase();
+            lower.contains("subahibifont") || text.contains("素晴字体")
+        })
+    })
 }
 
 /// Whether a `name` table records `family` (lowercased) as a family name
@@ -564,6 +618,25 @@ mod tests {
         assert!(!names_family(&table, "ms mincho"));
         assert!(!names_family(&table, "ms"));
         assert!(!names_family(&[0, 0], "ms gothic"));
+    }
+
+    #[test]
+    fn hijacked_patch_font_names_are_rejected() {
+        let hijacked = name_table(&[
+            (0x409, 1, "SimHei"),
+            (0x804, 1, "素晴字体"),
+            (0x804, 6, "素晴字体"),
+        ]);
+        let table = ttf_parser::name::Table::parse(&hijacked).unwrap();
+        assert!(name_table_is_hijacked(table.names));
+
+        let hijacked_en = name_table(&[(0x409, 1, "SubahibiFont")]);
+        let table_en = ttf_parser::name::Table::parse(&hijacked_en).unwrap();
+        assert!(name_table_is_hijacked(table_en.names));
+
+        let clean = name_table(&[(0x409, 1, "Hiragino Sans"), (0x411, 1, "ヒラギノ角ゴシック")]);
+        let table_clean = ttf_parser::name::Table::parse(&clean).unwrap();
+        assert!(!name_table_is_hijacked(table_clean.names));
     }
 
     #[test]

@@ -59,8 +59,27 @@ pub enum BcsValue {
     CheckNote(Box<BcsValue>),
 }
 
+pub use crate::encoding_detect::{
+    detect_bcs_encoding as detect_bcs_string_encoding, has_confident_utf8_cjk,
+};
+
 pub fn parse_bcs(buf: &[u8]) -> Option<BcsProgram> {
     parse_bcs_with_encoding(buf, SHIFT_JIS, SHIFT_JIS)
+}
+
+/// Parse a BCS script while automatically detecting its string pool encoding
+/// (UTF-8 with/without BOM, Shift-JIS, GBK, Big5, or Windows-1252).
+pub fn parse_bcs_auto(buf: &[u8]) -> Option<BcsProgram> {
+    let string_encoding = detect_bcs_string_encoding(buf);
+    parse_bcs_with_encoding(buf, SHIFT_JIS, string_encoding)
+}
+
+/// Parse a BCS script with an explicit string pool encoding and default Shift-JIS system table.
+pub fn parse_bcs_with_string_encoding(
+    buf: &[u8],
+    string_encoding: &'static Encoding,
+) -> Option<BcsProgram> {
+    parse_bcs_with_encoding(buf, SHIFT_JIS, string_encoding)
 }
 
 pub fn parse_bcs_with_encoding(
@@ -645,6 +664,14 @@ fn read_string_z(buf: &[u8], offset: usize, encoding: &'static Encoding) -> Opti
     let slice = &rest[..len];
     let text = if slice.starts_with(b"\xef\xbb\xbf") {
         encoding_rs::UTF_8.decode(slice).0
+    } else if encoding == encoding_rs::UTF_8 {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => std::borrow::Cow::Borrowed(valid),
+            // Graceful fallback for untranslated Shift-JIS metadata inside UTF-8 scripts.
+            Err(_) => SHIFT_JIS.decode_without_bom_handling(slice).0,
+        }
+    } else if has_confident_utf8_cjk(slice) {
+        encoding_rs::UTF_8.decode_without_bom_handling(slice).0
     } else {
         encoding.decode_without_bom_handling(slice).0
     };
