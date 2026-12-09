@@ -2455,7 +2455,11 @@ pub struct Vm {
     /// scheduler pass (the root and its children).
     pass_yields: usize,
     graph_text_encoding: Option<&'static encoding_rs::Encoding>,
+    /// `(system_encoding, scenario_prior, explicit_scenario_override)`.
+    /// When `explicit_scenario_override` is `None`, each BCS script is detected
+    /// automatically with `scenario_prior` as the short-script fallback.
     game_encodings: Option<(
+        &'static encoding_rs::Encoding,
         &'static encoding_rs::Encoding,
         Option<&'static encoding_rs::Encoding>,
     )>,
@@ -2819,33 +2823,37 @@ impl Vm {
         system: &'static encoding_rs::Encoding,
         scenario: &'static encoding_rs::Encoding,
     ) {
-        self.set_game_encodings_auto(system, Some(scenario));
+        self.set_game_encodings_auto(system, scenario, Some(scenario));
     }
 
-    /// Configure the default game code page and an optional BCS string-pool code
-    /// page (`None` enables per-script automatic encoding detection).
+    /// Configure the default game code page, the game-level scenario prior
+    /// (used as the short-script fallback in auto mode), and an optional
+    /// explicit BCS override (`None` enables per-script automatic detection).
     pub fn set_game_encodings_auto(
         &mut self,
         system: &'static encoding_rs::Encoding,
-        scenario: Option<&'static encoding_rs::Encoding>,
+        scenario_prior: &'static encoding_rs::Encoding,
+        explicit_override: Option<&'static encoding_rs::Encoding>,
     ) {
-        self.game_encodings = Some((system, scenario));
+        self.game_encodings = Some((system, scenario_prior, explicit_override));
         for task in &mut self.async_tasks {
-            task.vm.set_game_encodings_auto(system, scenario);
+            task.vm
+                .set_game_encodings_auto(system, scenario_prior, explicit_override);
         }
     }
 
     pub fn system_encoding(&self) -> &'static encoding_rs::Encoding {
         self.game_encodings
-            .map_or(encoding_rs::SHIFT_JIS, |(system, _)| system)
+            .map_or(encoding_rs::SHIFT_JIS, |(system, _, _)| system)
     }
 
     pub fn scenario_encoding_override(&self) -> Option<&'static encoding_rs::Encoding> {
-        self.game_encodings.and_then(|(_, scenario)| scenario)
+        self.game_encodings.and_then(|(_, _, explicit)| explicit)
     }
 
     pub fn scenario_encoding(&self) -> &'static encoding_rs::Encoding {
-        self.scenario_encoding_override()
+        self.game_encodings
+            .map(|(_, prior, explicit)| explicit.unwrap_or(prior))
             .unwrap_or_else(|| self.system_encoding())
     }
 

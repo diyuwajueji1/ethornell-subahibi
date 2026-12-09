@@ -1,6 +1,7 @@
 use crate::{Value, Vm, VmResult};
 use ethornell_script::bcs::{
-    BcsCommand, BcsProgram, BcsValue, detect_bcs_string_encoding, parse_bcs_with_encoding,
+    BcsCommand, BcsProgram, BcsValue, detect_bcs_string_encoding_with_fallback,
+    parse_bcs_with_encoding,
 };
 
 const BCS_MAGIC: &[u8] = b"BurikoCompiledScriptVer1.00\0";
@@ -195,9 +196,9 @@ impl Vm {
     }
 
     fn parse_scenario(&self, bytes: &[u8]) -> Option<(BcsProgram, &'static encoding_rs::Encoding)> {
-        let script_encoding = self
-            .scenario_encoding_override()
-            .unwrap_or_else(|| detect_bcs_string_encoding(bytes));
+        let script_encoding = self.scenario_encoding_override().unwrap_or_else(|| {
+            detect_bcs_string_encoding_with_fallback(bytes, self.scenario_encoding())
+        });
         let program = parse_bcs_with_encoding(bytes, self.system_encoding(), script_encoding)?;
         Some((program, script_encoding))
     }

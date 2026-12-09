@@ -6,14 +6,19 @@ use core_foundation::{
 };
 use std::{collections::HashMap, ffi::c_void, path::PathBuf};
 
-use crate::FontProvider;
+use crate::{FontProvider, font_fallback::ScriptLang};
 
 #[link(name = "CoreText", kind = "framework")]
 unsafe extern "C" {
     static kCTFontURLAttribute: CFStringRef;
 
     fn CTFontCreateWithName(name: CFStringRef, size: f64, matrix: *const c_void) -> CFTypeRef;
-    fn CTFontCreateForString(font: CFTypeRef, text: CFStringRef, range: CFRange) -> CFTypeRef;
+    fn CTFontCreateForStringWithLanguage(
+        font: CFTypeRef,
+        text: CFStringRef,
+        range: CFRange,
+        language: CFStringRef,
+    ) -> CFTypeRef;
     fn CTFontCopyPostScriptName(font: CFTypeRef) -> CFStringRef;
     fn CTFontCopyFamilyName(font: CFTypeRef) -> CFStringRef;
     fn CTFontCopyAttribute(font: CFTypeRef, attribute: CFStringRef) -> CFTypeRef;
@@ -25,11 +30,100 @@ unsafe extern "C" {
     ) -> bool;
 }
 
+/// Owned, immutable CoreText `CTFontRef` cached across fallback lookups.
+struct CachedCtFont(CFType);
+
+// SAFETY: `CTFontRef` is an immutable CoreFoundation/CoreText object documented
+// safe for cross-thread read queries and `CFRelease` on any thread; all access
+// to `AppleFallbackCache` is additionally serialized by a `Mutex`.
+unsafe impl Send for CachedCtFont {}
+
+/// Owned, immutable `CFStringRef` holding a static BCP-47 language tag.
+struct CachedCfString(CFString);
+
+// SAFETY: `CFStringRef` created via `CFString::new` is immutable and safe to
+// read or `CFRelease` across threads; access is serialized by a `Mutex`.
+unsafe impl Send for CachedCfString {}
+
+/// Process-lifetime cache for CoreText base font handles, BCP-47 language tags,
+/// and loaded outline `FontArc` faces so typewriter reveal and fast-forward
+/// never repeat `CTFontCreateWithName` or disk reads across FFI.
+#[derive(Default)]
+pub(crate) struct AppleFallbackCache {
+    base_fonts: HashMap<&'static str, Option<CachedCtFont>>,
+    lang_tags: HashMap<&'static str, CachedCfString>,
+    faces: HashMap<(PathBuf, String), Option<FontArc>>,
+}
+
+impl AppleFallbackCache {
+    fn base_font(&mut self, name: &'static str) -> Option<&CFType> {
+        self.base_fonts
+            .entry(name)
+            .or_insert_with(|| named_font(name).map(CachedCtFont))
+            .as_ref()
+            .map(|cached| &cached.0)
+    }
+
+    fn lang_tag(&mut self, tag: &'static str) -> CFStringRef {
+        self.lang_tags
+            .entry(tag)
+            .or_insert_with(|| CachedCfString(CFString::new(tag)))
+            .0
+            .as_concrete_TypeRef()
+    }
+}
+
+#[cfg(target_os = "ios")]
 pub(crate) fn preferred_family(prefer_sc: bool) -> &'static str {
     if prefer_sc {
         "PingFangSC-Regular"
     } else {
         "HiraginoSans-W3"
+    }
+}
+
+fn lang_profile(prefer_sc: bool, lang: ScriptLang) -> (&'static str, &'static str, [&'static str; 4]) {
+    let effective = match lang {
+        ScriptLang::Default => {
+            if prefer_sc {
+                ScriptLang::SimplifiedChinese
+            } else {
+                ScriptLang::Japanese
+            }
+        }
+        other => other,
+    };
+    match effective {
+        ScriptLang::Japanese | ScriptLang::Default => (
+            "ja",
+            "HiraginoSans-W3",
+            [
+                "PingFangSC-Regular",
+                "PingFangTC-Regular",
+                "HelveticaNeue",
+                "AppleSymbols",
+            ],
+        ),
+        ScriptLang::SimplifiedChinese => (
+            "zh-Hans",
+            "PingFangSC-Regular",
+            [
+                "HiraginoSans-W3",
+                "PingFangTC-Regular",
+                "HelveticaNeue",
+                "AppleSymbols",
+            ],
+        ),
+        ScriptLang::TraditionalChinese => (
+            "zh-Hant",
+            "PingFangTC-Regular",
+            [
+                "HiraginoSans-W3",
+                "PingFangSC-Regular",
+                "HelveticaNeue",
+                "AppleSymbols",
+            ],
+        ),
     }
 }
 
@@ -63,65 +157,74 @@ pub(crate) fn load_named_exact(requested: &str) -> Option<FontArc> {
 
 pub(crate) fn fallback_face(
     prefer_sc: bool,
+    lang: ScriptLang,
     ch: char,
-    faces: &mut HashMap<(PathBuf, String), Option<FontArc>>,
+    cache: &mut AppleFallbackCache,
 ) -> Option<FontArc> {
-    let font = named_font(preferred_family(prefer_sc))?;
-    let mut chars = [0; 2];
+    let (bcp47, primary_base, extras) = lang_profile(prefer_sc, lang);
+    let lang_ref = cache.lang_tag(bcp47);
+
+    // 1. Query cached base CTFont for the target script language first, falling
+    //    back to CoreText's language-aware cascade (`CTFontCreateForStringWithLanguage`)
+    //    so Han Unification variants and stroke weights match the active script
+    //    regardless of the host macOS UI locale.
+    let base_ref = cache.base_font(primary_base)?.as_CFTypeRef();
+    let mut chars = [0u16; 2];
     let chars = ch.encode_utf16(&mut chars);
-    let mut glyphs = [0; 2];
-    // The output buffer has room for each input UTF-16 code unit.
+    let mut glyphs = [0u16; 2];
+    // SAFETY: `base_ref` is a live `CTFontRef` borrowed from `cache.base_fonts`;
+    // `chars` and `glyphs` have length `>= chars.len()`.
     let covers = unsafe {
         CTFontGetGlyphsForCharacters(
-            font.as_CFTypeRef(),
+            base_ref,
             chars.as_ptr(),
             glyphs.as_mut_ptr(),
             chars.len() as CFIndex,
         )
     };
-    let matched = if covers {
-        Some(font)
+    let primary_match = if covers {
+        cached_outline_ref(base_ref, ch, &mut cache.faces)
     } else {
-        let mut utf8 = [0; 4];
+        let mut utf8 = [0u8; 4];
         let text = CFString::new(ch.encode_utf8(&mut utf8));
-        // Core Text uses UTF-16 length for CFString ranges.
-        owned_font(unsafe {
-            CTFontCreateForString(
-                font.as_CFTypeRef(),
+        // SAFETY: `base_ref` is a live `CTFontRef`, `text` and `lang_ref` are
+        // valid `CFStringRef`s, and `range` uses `text.char_len()` (UTF-16 units).
+        // `CTFontCreateForStringWithLanguage` returns a +1 owned `CTFontRef` or null.
+        let cascaded = owned_font(unsafe {
+            CTFontCreateForStringWithLanguage(
+                base_ref,
                 text.as_concrete_TypeRef(),
                 CFRange {
                     location: 0,
                     length: text.char_len(),
                 },
+                lang_ref,
             )
-        })
+        });
+        cascaded.and_then(|font| cached_outline_ref(font.as_CFTypeRef(), ch, &mut cache.faces))
     };
-    matched
-        .and_then(|font| cached_outline(&font, ch, faces))
-        .or_else(|| {
-            let complementary = named_font(preferred_family(!prefer_sc))?;
-            cached_outline(&complementary, ch, faces)
-        })
-        .or_else(|| {
-            // Try Traditional Chinese and neutral Latin system faces if the
-            // primary CoreText cascade returned a bitmap emoji/LastResort face.
-            for extra in ["PingFangTC-Regular", "HelveticaNeue", "AppleSymbols"] {
-                if let Some(candidate) = named_font(extra)
-                    && let Some(face) = cached_outline(&candidate, ch, faces)
-                {
-                    return Some(face);
-                }
-            }
-            None
-        })
+    if primary_match.is_some() {
+        return primary_match;
+    }
+
+    // 2. If CoreText returned a bitmap emoji / LastResort face or lacked an
+    //    outline, try cached complementary system outline faces in order.
+    for extra in extras {
+        if let Some(candidate_ref) = cache.base_font(extra).map(|f| f.as_CFTypeRef())
+            && let Some(face) = cached_outline_ref(candidate_ref, ch, &mut cache.faces)
+        {
+            return Some(face);
+        }
+    }
+    None
 }
 
-fn cached_outline(
-    font: &CFType,
+fn cached_outline_ref(
+    font_ref: CFTypeRef,
     ch: char,
     faces: &mut HashMap<(PathBuf, String), Option<FontArc>>,
 ) -> Option<FontArc> {
-    let key = file_face(font)?;
+    let key = file_face_ref(font_ref)?;
     // LastResort provides placeholders, and Apple Color Emoji supplies bitmap
     // glyphs. Use a complementary outline face instead.
     if key.1.contains("LastResort") || key.1.contains("AppleColorEmoji") {
@@ -140,16 +243,20 @@ fn cached_outline(
 
 fn named_font(name: &str) -> Option<CFType> {
     let name = CFString::new(name);
-    // A null transform requests the font's default matrix.
+    // SAFETY: `name` is a valid `CFStringRef`; null matrix requests the default
+    // identity transform; returns a +1 owned `CTFontRef` or null.
     owned_font(unsafe { CTFontCreateWithName(name.as_concrete_TypeRef(), 16.0, std::ptr::null()) })
 }
 
 fn owned_font(reference: CFTypeRef) -> Option<CFType> {
-    // Both font constructors transfer ownership of a non-null return value.
+    // SAFETY: Caller only passes a +1 owned `CFTypeRef` returned by a CoreText
+    // `Create`/`Copy` function, checked non-null before wrapping.
     (!reference.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(reference) })
 }
 
 fn family_name(font: &CFType) -> Option<String> {
+    // SAFETY: `font` is a valid `CTFontRef`; `CTFontCopyFamilyName` returns a
+    // +1 owned `CFStringRef` or null.
     let name = unsafe {
         let name = CTFontCopyFamilyName(font.as_CFTypeRef());
         if name.is_null() {
@@ -161,15 +268,23 @@ fn family_name(font: &CFType) -> Option<String> {
 }
 
 fn file_face(font: &CFType) -> Option<(PathBuf, String)> {
+    file_face_ref(font.as_CFTypeRef())
+}
+
+fn file_face_ref(font_ref: CFTypeRef) -> Option<(PathBuf, String)> {
+    // SAFETY: `font_ref` is a live `CTFontRef`; `CTFontCopyPostScriptName`
+    // returns a +1 owned `CFStringRef` or null.
     let name = unsafe {
-        let name = CTFontCopyPostScriptName(font.as_CFTypeRef());
+        let name = CTFontCopyPostScriptName(font_ref);
         if name.is_null() {
             return None;
         }
         CFString::wrap_under_create_rule(name)
     };
+    // SAFETY: `font_ref` is a live `CTFontRef` and `kCTFontURLAttribute` is a
+    // CoreText constant `CFStringRef`; returns a +1 owned `CFTypeRef` or null.
     let url = unsafe {
-        let url = CTFontCopyAttribute(font.as_CFTypeRef(), kCTFontURLAttribute);
+        let url = CTFontCopyAttribute(font_ref, kCTFontURLAttribute);
         if url.is_null() {
             return None;
         }

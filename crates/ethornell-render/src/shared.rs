@@ -380,9 +380,10 @@ pub(crate) fn rasterize_text_with_cache(
     let line_pitch = line_pitch
         .filter(|pitch| pitch.is_finite() && *pitch > 0.0)
         .unwrap_or(line_height as f32);
+    let lang = crate::font_fallback::ScriptLang::infer_from_text(text);
     let widths: Vec<u32> = lines
         .iter()
-        .map(|line| measure_line(font, fallback, line, px_height))
+        .map(|line| measure_line(font, fallback, line, px_height, lang))
         .collect();
     let style_overhang = styles
         .iter()
@@ -433,7 +434,7 @@ pub(crate) fn rasterize_text_with_cache(
                     ]
                 })
                 .unwrap_or(base_rgba);
-            let resolved = fallback.resolve(font, ch);
+            let resolved = fallback.resolve_for_lang(font, ch, lang);
             let scale = resolved.scale(px_height);
             let qx = (cursor_x * 4.0).round() as i32;
             let origin_x = qx.div_euclid(4);
@@ -648,9 +649,15 @@ fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyl
         .find(|style| style.start_char <= char_index && char_index < style.end_char)
 }
 
-fn measure_line(font: &FontArc, fallback: &FontFallback, text: &str, px_height: f32) -> u32 {
+fn measure_line(
+    font: &FontArc,
+    fallback: &FontFallback,
+    text: &str,
+    px_height: f32,
+    lang: crate::font_fallback::ScriptLang,
+) -> u32 {
     text.chars()
-        .map(|ch| fallback.resolve(font, ch).advance(px_height))
+        .map(|ch| fallback.resolve_for_lang(font, ch, lang).advance(px_height))
         .sum::<f32>()
         .ceil()
         .max(1.0) as u32

@@ -60,7 +60,9 @@ pub enum BcsValue {
 }
 
 pub use crate::encoding_detect::{
-    detect_bcs_encoding as detect_bcs_string_encoding, has_confident_utf8_cjk,
+    detect_bcs_encoding as detect_bcs_string_encoding,
+    detect_bcs_encoding_with_fallback as detect_bcs_string_encoding_with_fallback,
+    has_confident_utf8_cjk,
 };
 
 pub fn parse_bcs(buf: &[u8]) -> Option<BcsProgram> {

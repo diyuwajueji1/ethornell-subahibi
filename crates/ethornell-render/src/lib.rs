@@ -5,7 +5,7 @@ mod font_fallback;
 mod apple_font;
 mod shared;
 pub use font::FontProvider;
-pub use font_fallback::{FontFallback, ResolvedGlyph};
+pub use font_fallback::{FontFallback, ResolvedGlyph, ScriptLang};
 pub(crate) use shared::SYSTEM_CJK_FONT_CANDIDATES;
 pub use shared::{
     PresentationScale, RenderCommand, TextGlow, TextStyleSpan, TextureHandle, load_system_cjk_font,

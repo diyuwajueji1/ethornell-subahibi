@@ -123,9 +123,11 @@ impl GameEncodings {
                 "game.system_nls cannot be \"auto\"; use an explicit codepage or set game.nls = \"auto\"".into(),
             ));
         }
+        let encoding_override = read_encoding("encoding_override")?;
+        let nls = encoding_override.or(read_encoding("nls")?);
         Ok(Self {
             system_nls: system_raw.unwrap_or_default(),
-            nls: read_encoding("nls")?,
+            nls,
             system_nls_explicit: system_raw.is_some(),
             detected_scenario: None,
         })
@@ -209,7 +211,7 @@ impl GameEncodings {
             None if self.system_nls_explicit => Some(self.system()),
             None => None,
         };
-        vm.set_game_encodings_auto(self.system(), explicit_scenario);
+        vm.set_game_encodings_auto(self.system(), self.scenario(), explicit_scenario);
     }
 }
 
@@ -320,6 +322,13 @@ mod tests {
         let auto = read("nls = \"auto\"").unwrap();
         assert_eq!(auto.nls, Some(TextEncoding::Auto));
         assert_eq!(auto.scenario(), SHIFT_JIS);
+
+        let override_gbk = read("encoding_override = \"gbk\"").unwrap();
+        assert_eq!(override_gbk.nls, Some(TextEncoding::Gbk));
+        assert_eq!(override_gbk.scenario(), GBK);
+
+        let override_wins = read("nls = \"sjis\"\nencoding_override = \"big5\"").unwrap();
+        assert_eq!(override_wins.scenario(), BIG5);
 
         assert!(read("system_nls = \"auto\"").is_err());
         assert!(read("system_nls = 932").is_err());

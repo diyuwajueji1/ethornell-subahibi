@@ -7,6 +7,13 @@
 use encoding_rs::{BIG5, Encoding, GBK, SHIFT_JIS, UTF_8, WINDOWS_1252};
 
 const SAMPLE_BYTE_LIMIT: usize = 64 * 1024;
+/// Minimum total non-ASCII bytes required before legacy CJK/CP1252 statistical
+/// scoring is allowed to override the caller-supplied game-level prior encoding
+/// (unless unambiguous Shift-JIS kana or strict UTF-8 is present).
+const MIN_LEGACY_OVERRIDE_BYTES: usize = 16;
+/// Minimum score lead a competing legacy encoding must achieve over the prior
+/// encoding to override it on medium-length scripts.
+const MIN_LEGACY_OVERRIDE_MARGIN: i64 = 6;
 
 /// Top ~65 highest-frequency Simplified Chinese characters in natural prose.
 /// When GBK bytes are mistakenly decoded as Big5 (or vice versa), these
@@ -32,9 +39,24 @@ pub fn detect_encoding_from_strings<'a, I>(strings: I) -> &'static Encoding
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
+    detect_encoding_from_strings_with_fallback(strings, SHIFT_JIS)
+}
+
+/// Detect the most likely text encoding from raw script strings, falling back
+/// to `fallback` (typically the game-level prior detected across `data01*.arc`)
+/// when the script is pure ASCII, or when it contains too few non-ASCII bytes
+/// for legacy CJK/CP1252 heuristics to override the prior safely.
+pub fn detect_encoding_from_strings_with_fallback<'a, I>(
+    strings: I,
+    fallback: &'static Encoding,
+) -> &'static Encoding
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
     let mut bom_utf8_count = 0usize;
     let mut total_ascii_letters = 0usize;
     let mut total_bytes_seen = 0usize;
+    let mut non_ascii_bytes = 0usize;
     let mut non_ascii_samples: Vec<&'a [u8]> = Vec::new();
     let mut sampled_bytes = 0usize;
 
@@ -46,19 +68,20 @@ where
             bom_utf8_count += 1;
             continue;
         }
-        let has_non_ascii = raw.iter().any(|&b| b >= 0x80);
+        let sample_non_ascii = raw.iter().filter(|&&b| b >= 0x80).count();
         if total_bytes_seen < SAMPLE_BYTE_LIMIT * 2 {
             total_bytes_seen += raw.len();
             total_ascii_letters += raw.iter().filter(|b| b.is_ascii_alphabetic()).count();
         }
-        if has_non_ascii && sampled_bytes < SAMPLE_BYTE_LIMIT {
+        if sample_non_ascii > 0 && sampled_bytes < SAMPLE_BYTE_LIMIT {
             non_ascii_samples.push(raw);
+            non_ascii_bytes += sample_non_ascii;
             sampled_bytes += raw.len();
         }
     }
 
     if non_ascii_samples.is_empty() {
-        return if bom_utf8_count > 0 { UTF_8 } else { SHIFT_JIS };
+        return if bom_utf8_count > 0 { UTF_8 } else { fallback };
     }
 
     // 1. Check strict UTF-8 validity across all non-BOM non-ASCII strings.
@@ -91,23 +114,71 @@ where
         return UTF_8;
     }
 
-    // 2. Score the four legacy single/double-byte encodings used by BGI games & patches.
+    // 2. Short-script confidence guard: helper/system scripts often contain
+    //    only 2-4 kanji (e.g. a window title or menu label), where CP932 / GBK
+    //    / Big5 byte ranges overlap heavily. Keep the game-level prior unless
+    //    we see unambiguous Shift-JIS kana, clear Western CP1252 prose (mostly
+    //    ASCII letters with isolated smart quotes/accents), or enough non-ASCII
+    //    bytes for CJK statistical scoring.
+    if non_ascii_bytes < MIN_LEGACY_OVERRIDE_BYTES {
+        if has_clean_shift_jis_kana(&non_ascii_samples) {
+            return SHIFT_JIS;
+        }
+        let cp1252_score =
+            score_windows_1252(&non_ascii_samples, total_ascii_letters, total_bytes_seen);
+        let sjis_score = score_shift_jis(&non_ascii_samples);
+        let gbk_score = score_gbk(&non_ascii_samples);
+        let big5_score = score_big5(&non_ascii_samples);
+        if cp1252_score > 0
+            && cp1252_score > sjis_score.max(gbk_score).max(big5_score)
+                .saturating_add(MIN_LEGACY_OVERRIDE_MARGIN)
+        {
+            return WINDOWS_1252;
+        }
+        return fallback;
+    }
+
+    // 3. Score the four legacy single/double-byte encodings used by BGI games & patches.
     let sjis_score = score_shift_jis(&non_ascii_samples);
     let gbk_score = score_gbk(&non_ascii_samples);
     let big5_score = score_big5(&non_ascii_samples);
     let cp1252_score = score_windows_1252(&non_ascii_samples, total_ascii_letters, total_bytes_seen);
 
-    let mut best = (SHIFT_JIS, sjis_score);
-    for candidate in [
+    let candidates = [
+        (SHIFT_JIS, sjis_score),
         (GBK, gbk_score),
         (BIG5, big5_score),
         (WINDOWS_1252, cp1252_score),
-    ] {
+    ];
+    let mut best = candidates[0];
+    for candidate in &candidates[1..] {
         if candidate.1 > best.1 {
-            best = candidate;
+            best = *candidate;
         }
     }
+    if best.0 != fallback
+        && let Some(&(_, prior_score)) = candidates.iter().find(|&&(enc, _)| enc == fallback)
+        && best.1 <= prior_score.saturating_add(MIN_LEGACY_OVERRIDE_MARGIN)
+    {
+        return fallback;
+    }
     best.0
+}
+
+fn has_clean_shift_jis_kana(samples: &[&[u8]]) -> bool {
+    let mut kana = 0usize;
+    for &sample in samples {
+        let (decoded, _) = SHIFT_JIS.decode_without_bom_handling(sample);
+        for ch in decoded.chars() {
+            match ch {
+                '\u{FFFD}' | '\u{007F}'..='\u{009F}' | '\u{FF61}'..='\u{FF9F}' => return false,
+                c if c < ' ' && !matches!(c, '\n' | '\r' | '\t' | '\x0c') => return false,
+                '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30F6}' | '\u{30FC}' => kana += 1,
+                _ => {}
+            }
+        }
+    }
+    kana >= 2
 }
 
 fn score_shift_jis(samples: &[&[u8]]) -> i64 {
@@ -359,8 +430,17 @@ pub fn extract_bcs_raw_strings(buf: &[u8]) -> Vec<&[u8]> {
 
 /// Detect the string encoding of a single BCS script buffer.
 pub fn detect_bcs_encoding(buf: &[u8]) -> &'static Encoding {
+    detect_bcs_encoding_with_fallback(buf, SHIFT_JIS)
+}
+
+/// Detect the string encoding of a single BCS script buffer, falling back to
+/// `fallback` when the script has too few non-ASCII bytes for legacy scoring.
+pub fn detect_bcs_encoding_with_fallback(
+    buf: &[u8],
+    fallback: &'static Encoding,
+) -> &'static Encoding {
     let strings = extract_bcs_raw_strings(buf);
-    detect_encoding_from_strings(strings)
+    detect_encoding_from_strings_with_fallback(strings, fallback)
 }
 
 /// Conservative single-string UTF-8 check for mixed-encoding scripts.
@@ -486,5 +566,26 @@ mod tests {
         assert!(has_confident_utf8_cjk(b"\xef\xbb\xbfHello"));
         // Two consecutive 3-byte CJK/kana UTF-8 chars qualify
         assert!(has_confident_utf8_cjk("日本語".as_bytes()));
+    }
+
+    #[test]
+    fn short_ambiguous_kanji_scripts_preserve_game_level_prior() {
+        // 4 bytes (2 kanji, zero kana): too short for noisy GBK vs Shift-JIS heuristics.
+        let short_sjis = SHIFT_JIS.encode("設定").0.into_owned();
+        assert_eq!(
+            detect_encoding_from_strings_with_fallback([short_sjis.as_slice()], SHIFT_JIS),
+            SHIFT_JIS
+        );
+        let short_gbk = GBK.encode("设置").0.into_owned();
+        assert_eq!(
+            detect_encoding_from_strings_with_fallback([short_gbk.as_slice()], GBK),
+            GBK
+        );
+        // Short Shift-JIS with explicit kana still cleanly identifies as SHIFT_JIS even with GBK prior.
+        let short_kana = SHIFT_JIS.encode("はい").0.into_owned();
+        assert_eq!(
+            detect_encoding_from_strings_with_fallback([short_kana.as_slice()], GBK),
+            SHIFT_JIS
+        );
     }
 }
