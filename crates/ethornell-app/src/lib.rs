@@ -1284,9 +1284,7 @@ struct RuntimeTraceApi {
     /// onto a window via Graph92:89 (e.g. Subahibi speaker names) is rendered via
     /// the Retina 2x GPU DrawText pipeline instead of blurry 1x CPU pixels.
     retina_window_text: bool,
-    ruby_color_override: Option<[f32; 3]>,
-    bilingual_mode: bilingual::BilingualMode,
-    bilingual_dict: Option<Arc<bilingual::BilingualDictionary>>,
+    text_overlay: bilingual::TextOverlay,
     current_scenario_name: Option<String>,
     bitmap_text_overlays: BTreeMap<i32, BitmapTextOverlayRecord>,
     window_text_overlays: BTreeMap<i32, Vec<WindowTextOverlay>>,
@@ -1823,9 +1821,7 @@ impl RuntimeTraceApi {
             no_space_skip: false,
             edge_to_edge: cfg!(target_os = "macos"),
             retina_window_text: false,
-            ruby_color_override: None,
-            bilingual_mode: bilingual::BilingualMode::Original,
-            bilingual_dict: None,
+            text_overlay: bilingual::TextOverlay::default(),
             current_scenario_name: None,
             bitmap_text_overlays: BTreeMap::new(),
             window_text_overlays: BTreeMap::new(),
@@ -10979,13 +10975,16 @@ impl RuntimeEngine {
                 api.edge_to_edge = settings.edge_to_edge;
                 api.no_space_skip = settings.no_space_skip;
                 api.retina_window_text = settings.retina_window_text;
-                api.ruby_color_override = settings.ruby_color_override;
-                if let Some(dict_path) = settings.bilingual_dict_path.as_deref()
-                    && let Some(dict) = bilingual::BilingualDictionary::load_from_path(dict_path)
-                {
-                    api.bilingual_dict = Some(Arc::new(dict));
-                    api.bilingual_mode = settings.bilingual_mode;
-                }
+                let overlay_dict = settings
+                    .bilingual_dict_path
+                    .as_deref()
+                    .and_then(bilingual::BilingualDictionary::load_from_path)
+                    .map(Arc::new);
+                api.text_overlay.configure(
+                    overlay_dict,
+                    settings.bilingual_mode,
+                    settings.ruby_color_override,
+                );
                 api
             },
             options: ethornell_vm::VmRunOptions {

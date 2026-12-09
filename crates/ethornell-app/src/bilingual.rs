@@ -1,14 +1,16 @@
 use crate::{snapshot::TextNodeShadow, text_anim::RuntimeRubySpan};
 use ethornell_render::TextGlow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum BilingualMode {
     /// Japanese primary text with full-kanji furigana + secondary translated subtitle (EN/SC/TC/etc.).
     Bilingual,
     /// Japanese primary text with full-kanji furigana only (secondary subtitle hidden).
     JapaneseRuby,
     /// Original script text as-is.
+    #[default]
     Original,
 }
 
@@ -53,6 +55,122 @@ pub(crate) struct ChoiceBannerOverlay {
     pub(crate) jp: String,
     pub(crate) ruby_spans: Vec<RuntimeRubySpan>,
     pub(crate) subtitle: String,
+}
+
+/// Self-contained state and policy boundary for the optional bilingual subtitle
+/// and kanji furigana overlay. When no dictionary is loaded or `mode` is
+/// `BilingualMode::Original`, all overlay queries become no-ops and core BGI
+/// text rendering runs unmodified.
+#[derive(Clone, Default)]
+pub(crate) struct TextOverlay {
+    dict: Option<Arc<BilingualDictionary>>,
+    mode: BilingualMode,
+    ruby_color_override: Option<[f32; 3]>,
+}
+
+impl TextOverlay {
+    pub(crate) fn configure(
+        &mut self,
+        dict: Option<Arc<BilingualDictionary>>,
+        mode: BilingualMode,
+        ruby_color_override: Option<[f32; 3]>,
+    ) {
+        self.ruby_color_override = ruby_color_override;
+        if let Some(dict) = dict {
+            self.dict = Some(dict);
+            self.mode = mode;
+        } else {
+            self.dict = None;
+            self.mode = BilingualMode::Original;
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.dict.is_some() && self.mode != BilingualMode::Original
+    }
+
+    pub(crate) fn shows_subtitles(&self) -> bool {
+        self.dict.is_some() && self.mode == BilingualMode::Bilingual
+    }
+
+    pub(crate) fn mode(&self) -> BilingualMode {
+        self.mode
+    }
+
+    /// Advance `Bilingual -> JapaneseRuby -> Original`. Returns `None` if no
+    /// dictionary is loaded.
+    pub(crate) fn cycle_mode(&mut self) -> Option<BilingualMode> {
+        self.dict.as_ref()?;
+        self.mode = self.mode.next();
+        Some(self.mode)
+    }
+
+    /// Look up a dialogue/narration line under the current overlay mode.
+    /// Returns `(primary_text, extra_ruby, optional_subtitle)` when active and
+    /// matched.
+    pub(crate) fn lookup_line(
+        &self,
+        scenario: Option<&str>,
+        raw_text: &str,
+    ) -> Option<(String, Vec<RuntimeRubySpan>, Option<String>)> {
+        if !self.is_active() {
+            return None;
+        }
+        let (jp, spans, sub) = self.dict.as_ref()?.lookup_line(scenario, raw_text)?;
+        let subtitle = (self.mode == BilingualMode::Bilingual)
+            .then_some(sub)
+            .flatten();
+        Some((jp, spans, subtitle))
+    }
+
+    pub(crate) fn lookup_speaker(&self, name: &str) -> Option<&[RuntimeRubySpan]> {
+        if !self.is_active() {
+            return None;
+        }
+        self.dict.as_ref()?.lookup_speaker(name)
+    }
+
+    pub(crate) fn lookup_choice(&self, resource_name: &str) -> Option<&ChoiceBannerOverlay> {
+        if !self.is_active() {
+            return None;
+        }
+        self.dict.as_ref()?.lookup_choice(resource_name)
+    }
+
+    /// Compute furigana fill color and optional halo glow for a text node.
+    pub(crate) fn ruby_style(
+        &self,
+        body_color: [f32; 4],
+        shadow: TextNodeShadow,
+    ) -> ([f32; 4], Option<TextGlow>) {
+        let color = resolve_ruby_color(body_color, self.ruby_color_override);
+        let glow = match shadow {
+            TextNodeShadow::Message(_) => resolve_ruby_glow(body_color, shadow),
+            TextNodeShadow::Default(_) => {
+                if self.is_active() {
+                    resolve_ruby_glow(body_color, shadow)
+                } else {
+                    None
+                }
+            }
+        };
+        (color, glow)
+    }
+
+    /// Raise auto-generated ruby height slightly when overlay furigana is
+    /// active so small readings stay readable on Retina displays.
+    pub(crate) fn adjust_ruby_height(
+        &self,
+        node_size: f32,
+        has_ruby_spans: bool,
+        current_height: f32,
+    ) -> f32 {
+        if self.is_active() && has_ruby_spans {
+            current_height.max((node_size * 0.44).clamp(11.5, 14.0))
+        } else {
+            current_height
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -307,12 +425,9 @@ fn relative_luminance(color: [f32; 4]) -> f32 {
     0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
 }
 
-/// UX-designed contrast-adaptive furigana color:
-/// - Light frosted ADV box (dark body text): Deep Sky Cerulean `#1E4D7B`
-///   (8.8:1 contrast on white, echoing Subahibi's blue sky motif while staying
-///   clearly subordinate to `#000000` body kanji).
-/// - Dark NVL narration screen (light body text): Soft Sky Ice `#9CD2FF`
-///   (>11:1 contrast on dark backgrounds, gentle on the eyes).
+/// Contrast-adaptive furigana color:
+/// - Light ADV box (dark body text): `#1E4D7B` (~8.8:1 contrast on white).
+/// - Dark NVL screen (light body text): `#9CD2FF` (>11:1 contrast on dark).
 pub(crate) fn resolve_ruby_color(body_color: [f32; 4], override_rgb: Option<[f32; 3]>) -> [f32; 4] {
     if let Some([r, g, b]) = override_rgb {
         return [r, g, b, body_color[3]];
@@ -672,7 +787,7 @@ pub(crate) fn build_bilingual_subtitle_run(
     layout: crate::text::RuntimeFormattedTextLayout,
     text_color: [f32; 4],
 ) -> Option<OverlayTextRun> {
-    if api.bilingual_mode != BilingualMode::Bilingual {
+    if !api.text_overlay.shows_subtitles() {
         return None;
     }
     let surface_id = node.target_surface?;
@@ -822,15 +937,10 @@ pub(crate) fn collect_window_text_overlay_runs(
                 clip,
                 surface_z: surface.z,
             });
-            if api.bilingual_mode != BilingualMode::Original
-                && let Some(spans) = api
-                    .bilingual_dict
-                    .as_ref()
-                    .and_then(|dict| dict.lookup_speaker(&ov.text))
-            {
+            if let Some(spans) = api.text_overlay.lookup_speaker(&ov.text) {
                 let ruby_size = (ov.size * 0.40).clamp(11.5, 13.5);
-                let ruby_color = resolve_ruby_color(color, api.ruby_color_override);
-                let ruby_glow = resolve_ruby_glow(color, TextNodeShadow::Message(ov.shadow));
+                let (ruby_color, ruby_glow) =
+                    api.text_overlay.ruby_style(color, TextNodeShadow::Message(ov.shadow));
                 let mut runs: Vec<(String, f32, f32, f32)> = spans
                     .iter()
                     .map(|span| {
@@ -868,12 +978,9 @@ pub(crate) fn collect_choice_banner_overlay_runs(
     api: &crate::RuntimeTraceApi,
     maximum_priority: Option<i32>,
 ) -> Vec<OverlayTextRun> {
-    if api.bilingual_mode == BilingualMode::Original {
+    if !api.text_overlay.is_active() {
         return Vec::new();
     }
-    let Some(dict) = api.bilingual_dict.as_ref() else {
-        return Vec::new();
-    };
     let dark_halo = TextGlow {
         radius_x: 1,
         radius_y: 1,
@@ -900,7 +1007,7 @@ pub(crate) fn collect_choice_banner_overlay_runs(
             let Some(src_name) = api.bitmap_source_names.get(&region.normal_resource) else {
                 continue;
             };
-            let Some(choice) = dict.lookup_choice(src_name) else {
+            let Some(choice) = api.text_overlay.lookup_choice(src_name) else {
                 continue;
             };
             let (ix, iy) = api
@@ -947,7 +1054,7 @@ pub(crate) fn collect_choice_banner_overlay_runs(
                     surface_z: surface.z,
                 });
             }
-            if api.bilingual_mode == BilingualMode::Bilingual && !choice.subtitle.is_empty() {
+            if api.text_overlay.shows_subtitles() && !choice.subtitle.is_empty() {
                 let (wrapped_choice, choice_lines) =
                     wrap_subtitle_text(&choice.subtitle, 600.0, 21.0);
                 let (final_choice, choice_size, choice_lh) = if choice_lines > 1 {
@@ -1068,8 +1175,11 @@ C\t1-1_0715_01-2\tそんなこと出来ない\t5:7=でき\t我做不到那种事
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = crate::RuntimeTraceApi::new(manager);
         let tsv = "L\t你好世界\tこんにちは世界\t5:7=せかい\n";
-        api.bilingual_dict = Some(std::sync::Arc::new(BilingualDictionary::parse_tsv(tsv)));
-        api.bilingual_mode = BilingualMode::Bilingual;
+        api.text_overlay.configure(
+            Some(std::sync::Arc::new(BilingualDictionary::parse_tsv(tsv))),
+            BilingualMode::Bilingual,
+            None,
+        );
 
         let surface_id = 42;
         api.draw_window_text_at_once(surface_id, "你好世界", None);

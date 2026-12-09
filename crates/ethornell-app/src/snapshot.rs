@@ -519,22 +519,8 @@ pub(crate) fn compose_runtime_region(
                     .map(|mut clip| { clip.x -= origin[0] as f32; clip.y -= origin[1] as f32; clip });
                 let layout = api.formatted_text_layout(&positioned);
                 let shadow = api.text_node_shadow(&positioned);
-                let ruby_color =
-                    crate::bilingual::resolve_ruby_color(positioned.color, api.ruby_color_override);
-                let ruby_glow = match shadow {
-                    TextNodeShadow::Message(_) => {
-                        crate::bilingual::resolve_ruby_glow(positioned.color, shadow)
-                    }
-                    TextNodeShadow::Default(_) => {
-                        if api.bilingual_dict.is_some()
-                            && api.bilingual_mode != crate::bilingual::BilingualMode::Original
-                        {
-                            crate::bilingual::resolve_ruby_glow(positioned.color, shadow)
-                        } else {
-                            None
-                        }
-                    }
-                };
+                let (ruby_color, ruby_glow) =
+                    api.text_overlay.ruby_style(positioned.color, shadow);
                 draw_transformed_text_node_styled(
                     &mut out,
                     &positioned,

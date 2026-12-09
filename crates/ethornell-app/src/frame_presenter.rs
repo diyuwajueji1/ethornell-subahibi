@@ -517,19 +517,7 @@ fn compose_commands(
         let mut positioned = (*node).clone();
         positioned.x = x;
         positioned.y = cursor_y;
-        let ruby_color = crate::bilingual::resolve_ruby_color(color, api.ruby_color_override);
-        let ruby_glow = match node_shadow {
-            TextNodeShadow::Message(_) => crate::bilingual::resolve_ruby_glow(color, node_shadow),
-            TextNodeShadow::Default(_) => {
-                if api.bilingual_dict.is_some()
-                    && api.bilingual_mode != crate::bilingual::BilingualMode::Original
-                {
-                    crate::bilingual::resolve_ruby_glow(color, node_shadow)
-                } else {
-                    None
-                }
-            }
-        };
+        let (ruby_color, ruby_glow) = api.text_overlay.ruby_style(color, node_shadow);
         for (ruby, rx, ry, rsize) in text::ruby_draw_runs(&positioned, layout) {
             validate_text(&ruby, rsize)?;
             if ruby_glow.is_none()

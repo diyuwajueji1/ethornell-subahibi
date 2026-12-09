@@ -1227,13 +1227,9 @@ impl RuntimeTraceApi {
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
         let modern = self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused;
-        let bilingual_active = self.bilingual_dict.is_some()
-            && self.bilingual_mode != crate::bilingual::BilingualMode::Original;
-        if bilingual_active
-            && let Some((jp_text, extra_ruby, cn_subtitle)) = self
-                .bilingual_dict
-                .as_ref()
-                .and_then(|dict| dict.lookup_line(self.current_scenario_name.as_deref(), text))
+        if let Some((jp_text, extra_ruby, subtitle)) = self
+            .text_overlay
+            .lookup_line(self.current_scenario_name.as_deref(), text)
         {
             let mut parsed = crate::text_anim::parse_message_markup_for_encoding(
                 &jp_text,
@@ -1258,9 +1254,6 @@ impl RuntimeTraceApi {
                 }
             }
             parsed.ruby_spans.sort_by_key(|s| s.start_char);
-            let subtitle = (self.bilingual_mode == crate::bilingual::BilingualMode::Bilingual)
-                .then_some(cn_subtitle)
-                .flatten();
             return (parsed, subtitle, true);
         }
         let parsed = crate::text_anim::parse_message_markup_for_encoding(
@@ -1356,11 +1349,9 @@ impl RuntimeTraceApi {
     /// Cycle `Bilingual -> JapaneseRuby -> Original` live (`Cmd+L`) and
     /// immediately re-render every active message page on screen.
     pub(crate) fn cycle_bilingual_mode(&mut self) -> crate::bilingual::BilingualMode {
-        if self.bilingual_dict.is_none() {
-            return self.bilingual_mode;
-        }
-        self.bilingual_mode = self.bilingual_mode.next();
-        let mode = self.bilingual_mode;
+        let Some(mode) = self.text_overlay.cycle_mode() else {
+            return self.text_overlay.mode();
+        };
         let pages: Vec<(i32, MessagePage)> = self
             .message_pages
             .iter()
@@ -1825,19 +1816,18 @@ impl RuntimeTraceApi {
             return RuntimeFormattedTextLayout::plain(node);
         }
         let explicit_height = self.graph_defaults.text_style.ruby_height;
-        let mut ruby_height = if explicit_height > 0 {
+        let ruby_height = if explicit_height > 0 {
             explicit_height
         } else {
             (node.size.max(0.0) as i32).saturating_mul(self.graph_defaults.text_layout.font_percent)
                 / 100
         }
         .max(4) as f32;
-        if self.bilingual_dict.is_some()
-            && self.bilingual_mode != crate::bilingual::BilingualMode::Original
-            && !node.ruby_spans.is_empty()
-        {
-            ruby_height = ruby_height.max((node.size * 0.44).clamp(11.5, 14.0));
-        }
+        let ruby_height = self.text_overlay.adjust_ruby_height(
+            node.size,
+            !node.ruby_spans.is_empty(),
+            ruby_height,
+        );
         let ruby_x_offset = self.graph_defaults.text_style.ruby_x_offset as f32;
         let ruby_y_offset = self.graph_defaults.text_style.ruby_y_offset as f32;
         let apply_y_offset = self

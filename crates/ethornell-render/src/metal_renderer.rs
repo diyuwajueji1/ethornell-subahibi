@@ -69,43 +69,128 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+/// Owned `CVMetalTextureCacheRef` flushed and released automatically on drop.
+struct CvMetalTextureCache(NonNull<c_void>);
+
+impl CvMetalTextureCache {
+    fn create(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        let mut cache: *mut c_void = std::ptr::null_mut();
+        let device_ptr: *const ProtocolObject<dyn MTLDevice> = std::ptr::from_ref(device);
+        // SAFETY: `device_ptr` points to a live `MTLDevice` and `cache` is a valid out-pointer.
+        let status = unsafe {
+            CVMetalTextureCacheCreate(
+                std::ptr::null(),
+                std::ptr::null(),
+                device_ptr.cast(),
+                std::ptr::null(),
+                &mut cache,
+            )
+        };
+        if status != 0 {
+            return Err(EthornellError::Other(format!(
+                "CVMetalTextureCacheCreate failed with status {status}"
+            )));
+        }
+        NonNull::new(cache).map(Self).ok_or_else(|| {
+            EthornellError::Other("CVMetalTextureCacheCreate returned null".into())
+        })
+    }
+
+    fn flush(&mut self) {
+        // SAFETY: `self.0` is a live `CVMetalTextureCacheRef` owned by `self`.
+        unsafe { CVMetalTextureCacheFlush(self.0.as_ptr(), 0) };
+    }
+
+    fn create_bgra_texture(
+        &self,
+        pixel_buffer: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<CvMetalTexture> {
+        let mut cv_tex: *mut c_void = std::ptr::null_mut();
+        const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+        // SAFETY: `self.0` is a live cache, `pixel_buffer` is validated non-null by caller
+        // (`CVPixelBufferRef`), and `cv_tex` is a valid out-pointer receiving a +1 retained ref.
+        let status = unsafe {
+            CVMetalTextureCacheCreateTextureFromImage(
+                std::ptr::null(),
+                self.0.as_ptr(),
+                pixel_buffer,
+                std::ptr::null(),
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                width as usize,
+                height as usize,
+                0,
+                &mut cv_tex,
+            )
+        };
+        if status != 0 {
+            return Err(EthornellError::Other(format!(
+                "CVMetalTextureCacheCreateTextureFromImage failed with status {status}"
+            )));
+        }
+        NonNull::new(cv_tex).map(CvMetalTexture).ok_or_else(|| {
+            EthornellError::Other("CVMetalTextureCacheCreateTextureFromImage returned null".into())
+        })
+    }
+}
+
+impl Drop for CvMetalTextureCache {
+    fn drop(&mut self) {
+        // SAFETY: All `CvMetalTexture` instances created from this cache are dropped first
+        // (field declaration order in `MovieCvCache`), then the cache is flushed and released once.
+        unsafe {
+            CVMetalTextureCacheFlush(self.0.as_ptr(), 0);
+            CFRelease(self.0.as_ptr());
+        }
+    }
+}
+
+/// Owned `CVMetalTextureRef` released automatically on drop.
+struct CvMetalTexture(NonNull<c_void>);
+
+impl CvMetalTexture {
+    fn retain_metal_texture(&self) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        // SAFETY: `self.0` is a live `CVMetalTextureRef`; `CVMetalTextureGetTexture`
+        // returns a borrowed `id<MTLTexture>` valid for the lifetime of `self`.
+        let mtl_tex_ptr = unsafe { CVMetalTextureGetTexture(self.0.as_ptr()) };
+        if mtl_tex_ptr.is_null() {
+            return Err(EthornellError::Other(
+                "CVMetalTextureGetTexture returned null".into(),
+            ));
+        }
+        // SAFETY: `mtl_tex_ptr` is a valid non-null `id<MTLTexture>`; `Retained::retain`
+        // increments its Obj-C retain count so `TextureRecord` owns a strong reference.
+        unsafe {
+            Retained::retain(mtl_tex_ptr.cast::<ProtocolObject<dyn MTLTexture>>())
+                .ok_or_else(|| EthornellError::Other("failed to retain CVMetalTexture".into()))
+        }
+    }
+}
+
+impl Drop for CvMetalTexture {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` holds a balanced +1 CoreFoundation retain count and is released once.
+        unsafe { CFRelease(self.0.as_ptr()) };
+    }
+}
+
 struct MovieCvCache {
-    cache: *mut c_void,
     texture_id: TextureId,
-    active_cv_tex: Option<*mut c_void>,
-    retired_cv_tex: Vec<(u64, *mut c_void)>,
+    // Drop order matters: release all `CvMetalTexture` wrappers before flushing/releasing `cache`.
+    active_cv_tex: Option<CvMetalTexture>,
+    retired_cv_tex: Vec<(u64, CvMetalTexture)>,
+    cache: CvMetalTextureCache,
 }
 
 impl MovieCvCache {
     fn reclaim(&mut self, completed: u64) {
-        let mut i = 0;
-        while i < self.retired_cv_tex.len() {
-            if self.retired_cv_tex[i].0 <= completed {
-                let (_, ptr) = self.retired_cv_tex.swap_remove(i);
-                unsafe { CFRelease(ptr) };
-            } else {
-                i += 1;
-            }
-        }
+        // Dropping retired `CvMetalTexture` entries invokes `CFRelease` automatically.
+        self.retired_cv_tex.retain(|(sub, _)| *sub > completed);
     }
 
     fn flush(&mut self) {
-        unsafe { CVMetalTextureCacheFlush(self.cache, 0) };
-    }
-}
-
-impl Drop for MovieCvCache {
-    fn drop(&mut self) {
-        if let Some(ptr) = self.active_cv_tex.take() {
-            unsafe { CFRelease(ptr) };
-        }
-        for (_, ptr) in self.retired_cv_tex.drain(..) {
-            unsafe { CFRelease(ptr) };
-        }
-        unsafe {
-            CVMetalTextureCacheFlush(self.cache, 0);
-            CFRelease(self.cache);
-        }
+        self.cache.flush();
     }
 }
 
@@ -760,12 +845,11 @@ impl<'w> Renderer<'w> {
                 .remove(&id)
                 .map(|t| t.last_sampled_submission)
                 .unwrap_or(0);
-            if let Some(ptr) = cv.active_cv_tex.take() {
-                if last_sub <= self.tracker.completed() {
-                    unsafe { CFRelease(ptr) };
-                } else {
-                    cv.retired_cv_tex.push((last_sub, ptr));
+            if let Some(cv_tex) = cv.active_cv_tex.take() {
+                if last_sub > self.tracker.completed() {
+                    cv.retired_cv_tex.push((last_sub, cv_tex));
                 }
+                // Otherwise `cv_tex` drops immediately and calls `CFRelease`.
             }
             cv.reclaim(self.tracker.completed());
             cv.flush();
@@ -787,80 +871,32 @@ impl<'w> Renderer<'w> {
             ));
         }
         if self.movie_cv_cache.is_none() {
-            let mut cache: *mut c_void = std::ptr::null_mut();
-            let device_ptr: *const ProtocolObject<dyn MTLDevice> = Retained::as_ptr(&self.device);
-            let status = unsafe {
-                CVMetalTextureCacheCreate(
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    device_ptr.cast(),
-                    std::ptr::null(),
-                    &mut cache,
-                )
-            };
-            if status != 0 || cache.is_null() {
-                return Err(EthornellError::Other(format!(
-                    "CVMetalTextureCacheCreate failed with status {status}"
-                )));
-            }
+            let cache = CvMetalTextureCache::create(&self.device)?;
             let texture_id = self.allocate_texture_id()?;
             self.movie_cv_cache = Some(MovieCvCache {
-                cache,
                 texture_id,
                 active_cv_tex: None,
                 retired_cv_tex: Vec::new(),
+                cache,
             });
         }
         let completed = self.tracker.completed();
         let cv = self.movie_cv_cache.as_mut().expect("cv cache");
         cv.reclaim(completed);
 
-        let mut cv_tex: *mut c_void = std::ptr::null_mut();
-        const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
-        let status = unsafe {
-            CVMetalTextureCacheCreateTextureFromImage(
-                std::ptr::null(),
-                cv.cache,
-                pixel_buffer,
-                std::ptr::null(),
-                MTL_PIXEL_FORMAT_BGRA8_UNORM,
-                width as usize,
-                height as usize,
-                0,
-                &mut cv_tex,
-            )
-        };
-        if status != 0 || cv_tex.is_null() {
-            return Err(EthornellError::Other(format!(
-                "CVMetalTextureCacheCreateTextureFromImage failed with status {status}"
-            )));
-        }
-        let mtl_tex_ptr = unsafe { CVMetalTextureGetTexture(cv_tex) };
-        if mtl_tex_ptr.is_null() {
-            unsafe { CFRelease(cv_tex) };
-            return Err(EthornellError::Other(
-                "CVMetalTextureGetTexture returned null".into(),
-            ));
-        }
-        // SAFETY: CVMetalTextureGetTexture returns a borrowed id<MTLTexture> valid
-        // for the lifetime of `cv_tex`; retain it for `TextureRecord` while keeping
-        // `cv_tex` alive until GPU completion.
-        let texture: Retained<ProtocolObject<dyn MTLTexture>> = unsafe {
-            Retained::retain(mtl_tex_ptr.cast::<ProtocolObject<dyn MTLTexture>>())
-                .ok_or_else(|| EthornellError::Other("failed to retain CVMetalTexture".into()))?
-        };
+        let cv_tex = cv.cache.create_bgra_texture(pixel_buffer, width, height)?;
+        let texture = cv_tex.retain_metal_texture()?;
         let texture_id = cv.texture_id;
         let (prev_sub, prev_rev) = self
             .textures
             .get(&texture_id)
             .map(|t| (t.last_sampled_submission, t.content_revision))
             .unwrap_or((0, 0));
-        if let Some(old_ptr) = cv.active_cv_tex.replace(cv_tex) {
-            if prev_sub <= completed {
-                unsafe { CFRelease(old_ptr) };
-            } else {
-                cv.retired_cv_tex.push((prev_sub, old_ptr));
+        if let Some(old_tex) = cv.active_cv_tex.replace(cv_tex) {
+            if prev_sub > completed {
+                cv.retired_cv_tex.push((prev_sub, old_tex));
             }
+            // Otherwise `old_tex` drops immediately and calls `CFRelease`.
         }
         self.textures.insert(
             texture_id,
@@ -1042,6 +1078,8 @@ impl<'w> Renderer<'w> {
                 EthornellError::Other("failed to create Metal encoder for movie YUV".into())
             })?;
             encoder.setRenderPipelineState(&self.movie_yuv_pipeline);
+            // SAFETY: `movie.planes[0..3]` are live `R8Uint` textures bound to the
+            // three slots declared by `movie_yuv_fs`; `fullscreen_vs` draws 3 procedural vertices.
             unsafe {
                 encoder.setFragmentTexture_atIndex(Some(&*movie.planes[0]), 0);
                 encoder.setFragmentTexture_atIndex(Some(&*movie.planes[1]), 1);
@@ -1103,6 +1141,12 @@ impl<'w> Renderer<'w> {
         self.update_rgba_with_opaque(handle, image, Some(true))
     }
 
+    /// Upload RGBA pixels into an existing texture (or reallocate on size mismatch).
+    ///
+    /// Sync invariant for single-copy archive images: both branches copy `&image.rgba`
+    /// synchronously before returning (into either a GPU-tracked `upload_pool` staging
+    /// buffer or directly via `replaceRegion` when the texture is idle). Callers may
+    /// safely release their CPU `DecodedImage` immediately after this method returns.
     fn update_rgba_with_opaque(
         &mut self,
         handle: &TextureHandle,
@@ -1863,6 +1907,7 @@ impl<'w> Renderer<'w> {
             })?;
         if let Some(slot) = vertex_slot {
             let buffer = self.vertex_pool.buffer(slot);
+            // SAFETY: `buffer` is owned by `vertex_pool` and stays pinned until `present` completes.
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, 0);
             }
@@ -1910,6 +1955,8 @@ impl<'w> Renderer<'w> {
                 bound_scissor = Some(rect);
             }
             if bound_texture != Some(*texture) {
+                // SAFETY: `record.texture` is a live `MTLTexture` retained by `self.textures`
+                // and slot 0 matches `quad_fs` (`[[texture(0)]]`).
                 unsafe {
                     encoder.setFragmentTexture_atIndex(Some(&*record.texture), 0);
                 }
@@ -1921,6 +1968,7 @@ impl<'w> Renderer<'w> {
                 } else {
                     &self.nearest_sampler
                 };
+                // SAFETY: `sampler` is a live `MTLSamplerState` and slot 0 matches `quad_fs`.
                 unsafe {
                     encoder.setFragmentSamplerState_atIndex(Some(&**sampler), 0);
                 }
@@ -1928,6 +1976,7 @@ impl<'w> Renderer<'w> {
             }
             let count = vertex_range.end.saturating_sub(vertex_range.start) as usize;
             if count > 0 {
+                // SAFETY: `vertex_range` was produced from `vertices` uploaded into `vertex_slot`.
                 unsafe {
                     encoder.drawPrimitives_vertexStart_vertexCount(
                         MTLPrimitiveType::Triangle,
@@ -2164,6 +2213,7 @@ fn build_pipelines(
         let desc = MTLRenderPipelineDescriptor::new();
         desc.setVertexFunction(Some(&*quad_vs));
         desc.setFragmentFunction(Some(&*quad_fs));
+        // SAFETY: Color attachment index 0 is always valid on `MTLRenderPipelineDescriptor`.
         let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         att.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         att.setWriteMask(MTLColorWriteMask::All);
@@ -2219,6 +2269,7 @@ fn build_pipelines(
         let desc = MTLRenderPipelineDescriptor::new();
         desc.setVertexFunction(Some(&*fullscreen_vs));
         desc.setFragmentFunction(Some(fs));
+        // SAFETY: Color attachment index 0 is always valid on `MTLRenderPipelineDescriptor`.
         let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         att.setPixelFormat(format);
         att.setWriteMask(MTLColorWriteMask::All);
@@ -2259,6 +2310,7 @@ fn configure_layers(
     root_layer: &CALayer,
     metal_layer: &CAMetalLayer,
 ) -> Result<()> {
+    // SAFETY: `kCGColorSpaceSRGB` is a static CoreGraphics CFString constant.
     let srgb = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
     let black = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
 
@@ -2290,6 +2342,7 @@ fn create_texture(
     storage_mode: MTLStorageMode,
     usage: MTLTextureUsage,
 ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    // SAFETY: `width` and `height` are validated > 0 and <= `MAX_TEXTURE_DIMENSION_2D`.
     let desc = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
             format,
@@ -2333,6 +2386,7 @@ fn make_render_pass_descriptor(
     clear_color: ClearColor,
 ) -> Retained<MTLRenderPassDescriptor> {
     let desc = MTLRenderPassDescriptor::new();
+    // SAFETY: Color attachment index 0 is always valid on `MTLRenderPassDescriptor`.
     let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     att.setTexture(Some(target));
     att.setLoadAction(load_action);
@@ -2358,6 +2412,9 @@ fn encode_screen_filter_pass(
             EthornellError::Other("failed to create Metal encoder for screen filter".into())
         })?;
     encoder.setRenderPipelineState(pipeline);
+    // SAFETY: `source` and `mask` are live `MTLTexture`s matching `screen_filter_fs`
+    // texture slots 0/1; `uniform_bytes` is a non-null `FilterUniform` slice copied
+    // immediately by `setFragmentBytes_length_atIndex`; `fullscreen_vs` draws 3 vertices.
     unsafe {
         encoder.setFragmentTexture_atIndex(Some(source), 0);
         encoder.setFragmentTexture_atIndex(Some(mask), 1);
