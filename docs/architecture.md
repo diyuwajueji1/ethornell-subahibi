@@ -1,0 +1,47 @@
+# Architecture Notes
+
+This document summarizes the macOS- and *Subarashiki Hibi*-specific subsystems in `ethornell-subahibi` relative to upstream [`xmoezzz/ethornell-rs`](https://github.com/xmoezzz/ethornell-rs).
+
+## 1. Native Metal 2D Renderer (`crates/ethornell-render/src/metal_renderer.rs`)
+
+On macOS (`cfg(all(target_os = "macos", not(feature = "native-gpu")))`), `ethornell-render` compiles a direct `objc2-metal` backend instead of `wgpu`.
+
+- **Command Encoding & Memory Hygiene**: Frame presentation (`render`), crossfade composition (`compose_crossfade`), staging texture blits (`update_rgba_with_opaque`), and YUV movie conversion (`upload_movie_yuv420`) each wrap Metal command buffer creation and Objective-C temporary objects inside `objc2::rc::autoreleasepool`.
+- **In-Flight Tracking & Staging Pool**: `SubmissionTracker` attaches a Metal completion handler (`addCompletedHandler`) per committed command buffer and advances an atomic `completed_id`. `BufferPool` only recycles a staging/vertex slot once `slot.last_submission <= tracker.completed()`, eliminating CPU/GPU overwrite races.
+- **Single-Copy Archive Image Uploads**: Both branches of `update_rgba_with_opaque` (idle `replaceRegion` and in-flight staging-buffer copy + blit) copy `&image.rgba` synchronously before returning. `frame_presenter.rs` can therefore release immutable CPU archive image buffers (`release_uploaded_archive_image`) immediately after upload with no synchronization race.
+- **GPU Screen Filters & Crossfades**: BGI tint/fade/mosaic/mask-wipe filters and sprite crossfades run as fullscreen Metal fragment passes (`screen_filter_fs` in `metal_shaders.metal`) rather than CPU pixel loops.
+
+## 2. AVFoundation Hardware Movie Playback (`crates/ethornell-app/src/mac_av_movie.rs`)
+
+- All five *Subarashiki Hibi* movies (`op.mpg`, `carsed.mpg`, `fsmile.mpg`, `hill.mpg`, `ed_air.mpg`) in both Full Voice HD (2018) and 15th Anniversary are identical MPEG-1 (`1280×960`, `yuv420p`, `50 fps`) + MP2 (`48 kHz`, stereo, `192 kbps`) streams.
+- Currently, the macOS build decodes pre-transcoded `.mp4`/`.mov` files from `<game_dir>/movies/<stem>.mp4` via `AVPlayer` + `AVPlayerItemVideoOutput` (VideoToolbox hardware decode).
+- Decoded `CVPixelBufferRef` frames are wrapped in an RAII `CvPixelBuffer` handle and bound directly to Metal textures via `CVMetalTextureCacheCreateTextureFromImage` (`CvMetalTextureCache` / `CvMetalTexture` RAII wrappers in `metal_renderer.rs`), avoiding CPU readback.
+
+## 3. CoreText Multi-Script Fallback (`crates/ethornell-render/src/apple_font.rs`, `font_fallback.rs`)
+
+- **Language-Aware Cascade**: `ScriptLang::infer_from_text` classifies each rendered text run as `Japanese`, `SimplifiedChinese`, `TraditionalChinese`, or `Default` (preserving `Default` for kana-free Japanese names/titles). Both layout measurement (`measure_line`) and rasterization (`rasterize_text_with_cache`) use the same inferred language hint.
+- **Han Unification Discipline**: `apple_font::fallback_face` queries `CTFontCreateForStringWithLanguage` with explicit BCP-47 tags (`"ja"`, `"zh-Hans"`, `"zh-Hant"`) and script-matched base faces (`HiraginoSans-W3`, `PingFangSC-Regular`, `PingFangTC-Regular`) so glyph variants and stroke weights stay consistent regardless of the host macOS UI locale.
+- **Caching**: Base `CTFontRef` handles, BCP-47 `CFStringRef` tags, loaded TTF/TTC `FontArc` faces, and resolved `(ScriptLang, char)` entries are cached across frames so typewriter reveal and fast-forward do not repeat CoreText FFI or disk reads.
+- **Legacy Patch Font Guard**: `FontProvider::is_hijacked_patch_font_bytes` detects and skips legacy Shift-JIS codepoint-remapped patch fonts (e.g. `SubahibiFont` / `素晴字体`).
+
+## 4. Automatic BCS Script Encoding Detection (`crates/ethornell-script/src/encoding_detect.rs`)
+
+- **Game-Level Prior**: On startup (when `[game] encoding_override` / `nls` is `"auto"` or omitted), `GameEncodings::resolve_auto` samples BCS scripts from `data01*.arc` to establish a game-level prior encoding (`SHIFT_JIS`, `UTF_8`, `GBK`, `BIG5`, or `WINDOWS_1252`).
+- **Per-Script Detection with Short-Script Guard**: When the VM loads an individual `BurikoCompiledScriptVer1.00` buffer (`crates/ethornell-vm/src/scenario.rs`), it checks:
+  1. Explicit UTF-8 BOM (`\xEF\xBB\xBF`) strings (always decoded as UTF-8, allowing mixed UTF-8 BOM + CP932 patches).
+  2. Strict UTF-8 validation across non-BOM non-ASCII strings.
+  3. A minimum non-ASCII sample threshold (`16` bytes) before legacy CJK statistical scoring (`CP932` / `GBK` / `Big5`) can override the game-level prior, preventing short 2–4 kanji system/menu scripts from flipping encodings. Explicit Shift-JIS kana or high-ASCII CP1252 Western prose bypasses the CJK guard cleanly.
+- **Escape Hatch**: Setting `[game] encoding_override = "sjis" | "gbk" | "big5" | "cp1252" | "utf8"` (or legacy `nls`) disables heuristics completely and locks scenario decoding to the specified codepage.
+
+## 5. Text Overlay Boundary & Retina Speaker Box (`crates/ethornell-app/src/bilingual.rs`)
+
+- **Isolated State**: Optional bilingual subtitles and kanji furigana live inside `bilingual::TextOverlay`, stored as a single field on `RuntimeTraceApi`. When no dictionary is loaded or `mode` is `Original`, all overlay queries return `None` / no-ops and core BGI text rendering runs unmodified.
+- **Retina Speaker Box (`Graph92:9C` → `Graph92:89`)**: In *Subahibi*, speaker names are drawn onto a scratch bitmap (`Graph92:9C`) and composited onto the dialogue window (`Graph92:89`). When `retina_window_text` is enabled (macOS default), the engine records the text overlay metadata and draws the speaker name (and optional speaker furigana) through the 2x Retina GPU `DrawText` path instead of blitting 1x CPU pixels.
+- **Progressive Typewriter Reveal**: Compound kanji furigana and secondary subtitles track `text_runtime.reveal_fraction()` so readings and translations appear in sync with the main dialogue line.
+
+## 6. Subahibi Profile & Save Format Notes
+
+- **Game Profile (`crates/ethornell-app/src/app_settings.rs`)**: Matching `Subarashikihibi*` from `system.arc:ipl._bp` activates *Subahibi* defaults (config screen layout fix, calibrated volume curve, `0.85` dialogue scale, Space-hold no-skip, portable storage, and auto-discovery of `subahibi_bilingual.tsv`) without relying on `LSEnvironment` variables in `Info.plist`.
+- **Save Compatibility (`BGI.gdb` vs `.sud`)**:
+  - `BGI.gdb` (`BURIKO GDB 3.00`, storing CG/BGM/EXTRA unlocks and read-text flags) shares the same format between Full Voice HD (2018) and 15th Anniversary and can be transferred or merged.
+  - Individual `.sud` save slots embed VM bytecode offsets from `scrmain._bp` and are **not** compatible between Full Voice HD (BGI 1.6x) and 15th Anniversary (BGI 2.x compact).
