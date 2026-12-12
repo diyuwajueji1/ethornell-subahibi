@@ -40,18 +40,27 @@ pub(crate) fn prepare_frame(
         if let Some(item) = api.directshow_movie_draw_item() {
             #[cfg(target_os = "macos")]
             {
-                if let Some((pb, width, height, _)) = api.active_mac_movie_pixel_buffer() {
+                let texture = if let Some((pb, width, height, _)) = api.active_mac_movie_pixel_buffer() {
+                    Some(renderer.bind_movie_pixel_buffer(pb, width, height)?)
+                } else if let Some((_, _, frame)) = api.gpu_movie_frame.as_ref() {
+                    Some(renderer.upload_movie_yuv420(
+                        frame.width as u32,
+                        frame.height as u32,
+                        [&frame.data_y, &frame.data_u, &frame.data_v],
+                        [frame.linesize_y, frame.linesize_u, frame.linesize_v],
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(texture) = texture {
                     if let Some((_, old)) = presenter.movie_texture.take() {
                         renderer.remove_texture(old.handle.id);
                     }
-                    let texture = renderer.bind_movie_pixel_buffer(pb, width, height)?;
                     commands.push(texture_command(&item, &texture, graph_render_z(item.z)));
+                    presenter.schedule.commit(plan);
+                    return Ok(Some(commands));
                 }
-                presenter.schedule.commit(plan);
-                return Ok(Some(commands));
             }
-            #[cfg(not(target_os = "macos"))]
-            {
             let image = api.graph_images.get(&item.key).expect("movie draw image");
             check_frame_budget(2, image_bytes(image)?, 0)?;
             let revision = api.graph_image_revision(&item.key);
@@ -77,7 +86,6 @@ pub(crate) fn prepare_frame(
             }
             let (_, cached) = presenter.movie_texture.as_ref().expect("movie texture");
             commands.push(texture_command(&item, &cached.handle, graph_render_z(item.z)));
-            }
         }
         commands
     } else {
