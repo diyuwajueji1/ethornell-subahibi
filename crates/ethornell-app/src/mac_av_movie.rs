@@ -188,11 +188,12 @@ impl MacAvMovie {
                 // Query duration synchronously from the local MP4 moov atom.
                 let asset_dur: CMTime = msg_send![&*asset, duration];
                 let dur_sec = CMTimeGetSeconds(asset_dur);
-                let duration_ms = if dur_sec.is_finite() && dur_sec > 0.0 {
-                    (dur_sec * 1000.0).round() as i32
-                } else {
-                    0
-                };
+                let playable: Bool = msg_send![&*asset, isPlayable];
+                if !playable.as_bool() || !dur_sec.is_finite() || dur_sec <= 0.0 {
+                    tracing::warn!(path = %path.display(), "Cannot play macOS movie override");
+                    return None;
+                }
+                let duration_ms = (dur_sec * 1000.0).round() as i32;
 
                 let item: Option<Retained<AnyObject>> =
                     msg_send![class!(AVPlayerItem), playerItemWithAsset: &*asset];

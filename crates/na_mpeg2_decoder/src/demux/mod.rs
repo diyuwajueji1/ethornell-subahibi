@@ -203,6 +203,11 @@ impl Demuxer {
         }
     }
 
+    /// Bytes retained for a partial packet between pushes.
+    pub fn pending_bytes(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Feed bytes and return extracted video ES chunks.
     pub fn push(&mut self, data: &[u8], pts_90k: Option<i64>) -> Vec<Packet> {
         let mut out = Vec::new();

@@ -32,17 +32,14 @@ impl FrameSchedule {
         let movie = api.active_global_movie_handle().and_then(|handle| {
             (api.graph_effects.state(handle) == 0).then(|| {
                 let key = format!("runtime:movie:{handle}");
-                #[cfg(target_os = "macos")]
-                let revision = api
-                    .active_mac_movie_revision(handle)
-                    .or_else(|| api.graph_images.contains_key(&key).then(|| api.graph_image_revision(&key)));
-                #[cfg(not(target_os = "macos"))]
                 let revision = api
                     .gpu_movie_frame
                     .as_ref()
                     .filter(|(id, _, _)| *id == handle)
                     .map(|(_, revision, _)| *revision)
                     .or_else(|| api.graph_images.contains_key(&key).then(|| api.graph_image_revision(&key)));
+                #[cfg(target_os = "macos")]
+                let revision = api.active_mac_movie_revision(handle).or(revision);
                 MovieStamp {
                     handle,
                     revision,

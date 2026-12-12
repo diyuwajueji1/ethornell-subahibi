@@ -474,6 +474,29 @@ pub(crate) fn read_runtime_movie_bytes(
     archive: &str,
     file: &str,
 ) -> Option<super::MovieBytes> {
+    #[cfg(target_os = "macos")]
+    {
+        if super::file_policy::restricted() && !authorized_archive_arg(archive) {
+            return None;
+        }
+        if !super::file_policy::restricted()
+            && !named_archive(archive)
+            && let Some(path) = find_runtime_file(manager, archive, file)
+            && let Ok(open_file) = std::fs::File::open(path)
+            && let Ok(meta) = open_file.metadata()
+            && meta.is_file()
+        {
+            return Some(super::MovieBytes::LooseFile {
+                file: std::sync::Arc::new(std::sync::Mutex::new(open_file)),
+                len: meta.len(),
+            });
+        }
+        if let Some(entry) = find_runtime_resource(manager, archive, file)
+            && let Ok(Some(slice)) = manager.open_raw_slice_by_entry(&entry)
+        {
+            return Some(super::MovieBytes::ArchiveSlice(slice));
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     if super::mp4_movie::Mp4MovieDecoder::supports_resource(file) {
         if let Some(policy) = super::file_policy::active() {

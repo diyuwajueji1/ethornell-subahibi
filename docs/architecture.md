@@ -11,10 +11,10 @@ On macOS (`cfg(all(target_os = "macos", not(feature = "native-gpu")))`), `ethorn
 - **Single-Copy Archive Image Uploads**: Both branches of `update_rgba_with_opaque` (idle `replaceRegion` and in-flight staging-buffer copy + blit) copy `&image.rgba` synchronously before returning. `frame_presenter.rs` can therefore release immutable CPU archive image buffers (`release_uploaded_archive_image`) immediately after upload with no synchronization race.
 - **GPU Screen Filters & Crossfades**: BGI tint/fade/mosaic/mask-wipe filters and sprite crossfades run as fullscreen Metal fragment passes (`screen_filter_fs` in `metal_shaders.metal`) rather than CPU pixel loops.
 
-## 2. AVFoundation Hardware Movie Playback (`crates/ethornell-app/src/mac_av_movie.rs`)
+## 2. Movie Playback
 
-- All five *Subarashiki Hibi* movies (`op.mpg`, `carsed.mpg`, `fsmile.mpg`, `hill.mpg`, `ed_air.mpg`) in both Full Voice HD (2018) and 15th Anniversary are identical MPEG-1 (`1280×960`, `yuv420p`, `50 fps`) + MP2 (`48 kHz`, stereo, `192 kbps`) streams.
-- Currently, the macOS build decodes pre-transcoded `.mp4`/`.mov` files from `<game_dir>/movies/<stem>.mp4` via `AVPlayer` + `AVPlayerItemVideoOutput` (VideoToolbox hardware decode).
+- All five *Subarashiki Hibi* movies (`op.mpg`, `carsed.mpg`, `fsmile.mpg`, `hill.mpg`, `ed_air.mpg`) in both Full Voice HD (2018) and 15th Anniversary are identical MPEG-1 (`1280×960`, `yuv420p`) + MP2 (`48 kHz`, stereo, `192 kbps`) streams.
+- The engine first looks for a local `.mp4`/`.mov` override and plays it with `AVPlayer` and `AVPlayerItemVideoOutput`. With the original archives alone, it reads the MPEG program stream in bounded chunks. The first pass probes duration and gathers the compressed MP2 soundtrack for the existing streaming audio backend. Rust decodes MPEG-1 video on demand and uploads its YUV420 planes to the existing Metal BT.601 shader.
 - Decoded `CVPixelBufferRef` frames are wrapped in an RAII `CvPixelBuffer` handle and bound directly to Metal textures via `CVMetalTextureCacheCreateTextureFromImage` (`CvMetalTextureCache` / `CvMetalTexture` RAII wrappers in `metal_renderer.rs`), avoiding CPU readback.
 
 ## 3. CoreText Multi-Script Fallback (`crates/ethornell-render/src/apple_font.rs`, `font_fallback.rs`)

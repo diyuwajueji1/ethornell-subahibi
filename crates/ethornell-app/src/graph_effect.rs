@@ -6,7 +6,10 @@ use na_mpeg2_decoder::{Decoder, Frame, StreamType, frame_to_rgba_bt601_limited, 
 
 use crate::MovieBytes;
 use crate::audio_runtime::{AudioCommand, StreamBytes};
+#[cfg(not(target_os = "macos"))]
 use crate::mp4_movie::Mp4MovieDecoder;
+#[cfg(target_os = "macos")]
+use crate::{mac_av_movie::MacAvMovie, streamed_mpeg::{MpegPackets, MovieReader}};
 
 /// Audio channels for movie soundtracks: above the channels script sounds use.
 const MOVIE_AUDIO_CHANNEL_BASE: i32 = 0x4000_0000;
@@ -119,7 +122,10 @@ pub(crate) fn movie_audio_commands(
 #[derive(Debug)]
 struct MovieDecoder {
     source: Option<MovieBytes>,
+    #[cfg(not(target_os = "macos"))]
     container: Option<Mp4MovieDecoder>,
+    #[cfg(target_os = "macos")]
+    streamed_mpeg: Option<MpegPackets>,
     packets: Vec<MoviePacket>,
     /// The movie soundtrack, played as one stream by the audio frontend.
     audio: Option<StreamBytes>,
@@ -154,6 +160,7 @@ pub(crate) fn rgba_movie_frame(frame: &Frame) -> DecodedImage {
 
 impl MovieDecoder {
     fn new(source: MovieBytes, _resource: &str) -> Option<Self> {
+        #[cfg(not(target_os = "macos"))]
         if Mp4MovieDecoder::supports_resource(_resource) || source.probe_mp4() {
             let mut container = Mp4MovieDecoder::new(source, _resource)?;
             let duration_ms = container.duration_ms();
@@ -179,6 +186,41 @@ impl MovieDecoder {
                 flushed: false,
                 failed: false,
             });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let input: Option<Box<dyn MovieReader>> = match &source {
+                MovieBytes::ArchiveSlice(slice) => Some(Box::new(slice.clone_at_start())),
+                MovieBytes::LooseFile { file, len } => Some(Box::new(crate::SharedFileReader {
+                    file: Arc::clone(file), len: *len, pos: 0,
+                })),
+                MovieBytes::Heap(_) => None,
+            };
+            if let Some(input) = input {
+                let (stream, meta) = MpegPackets::open(input)
+                    .inspect_err(|error| tracing::warn!(resource = _resource, %error, "Could not read MPEG movie"))
+                    .ok()?;
+                tracing::info!(resource = _resource, duration_ms = meta.duration_ms,
+                    frame_interval_ms = meta.frame_interval_ms, "Opened streamed MPEG movie");
+                return Some(Self {
+                    source: None,
+                    streamed_mpeg: Some(stream),
+                    packets: Vec::new(),
+                    audio: meta.audio,
+                    decoder: Decoder::new(),
+                    pending_frames: VecDeque::new(),
+                    packet_index: 0,
+                    frame_index: None,
+                    current_frame: None,
+                    audio_start_ms: meta.audio_start_ms,
+                    delivered_index: None,
+                    frame_interval_ms: meta.frame_interval_ms,
+                    size: Some(meta.size),
+                    duration_ms: meta.duration_ms,
+                    flushed: false,
+                    failed: false,
+                });
+            }
         }
         let bytes = source.as_slice();
         let duration_ms = probe_mpeg_duration_ms(bytes);
@@ -228,7 +270,10 @@ impl MovieDecoder {
             .find_map(|packet| sequence_frame_size(&bytes[packet.range.clone()]));
         Some(Self {
             source: Some(source),
+            #[cfg(not(target_os = "macos"))]
             container: None,
+            #[cfg(target_os = "macos")]
+            streamed_mpeg: None,
             packets,
             audio: (!audio.is_empty()).then(|| StreamBytes(audio.into())),
             decoder,
@@ -247,6 +292,7 @@ impl MovieDecoder {
     }
 
     fn reset(&mut self) {
+        #[cfg(not(target_os = "macos"))]
         if let Some(container) = self.container.as_mut() {
             container.reset();
         }
@@ -258,9 +304,24 @@ impl MovieDecoder {
         self.delivered_index = None;
         self.flushed = false;
         self.failed = false;
+        #[cfg(target_os = "macos")]
+        if let Some(stream) = self.streamed_mpeg.as_mut()
+            && let Err(error) = stream.rewind()
+        {
+            tracing::warn!(%error, "Could not rewind MPEG movie");
+            self.failed = true;
+        }
+    }
+
+    fn outputs_planar_frames(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        { self.container.is_none() }
+        #[cfg(target_os = "macos")]
+        { true }
     }
 
     fn frame_at(&mut self, position_ms: i32) -> Option<DecodedImage> {
+        #[cfg(not(target_os = "macos"))]
         if let Some(container) = self.container.as_mut() {
             let image = container.frame_at(position_ms);
             self.frame_index = container.frame_index();
@@ -302,6 +363,29 @@ impl MovieDecoder {
             }
             if self.failed {
                 return None;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(stream) = self.streamed_mpeg.as_mut()
+                && !self.flushed
+            {
+                match stream.next_video_packet() {
+                    Ok(Some(packet)) => {
+                        match self.decoder.decode_shared(&packet.data, packet.pts_90k) {
+                            Ok(frames) => self.pending_frames.extend(frames),
+                            Err(error) => {
+                                tracing::warn!(%error, "Could not decode MPEG movie frame");
+                                self.failed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not read next MPEG movie packet");
+                        self.failed = true;
+                        return None;
+                    }
+                }
             }
             if let Some(packet) = self.packets.get(self.packet_index) {
                 self.packet_index += 1;
@@ -348,7 +432,35 @@ struct GraphEffectProcess {
     volume: i32,
     result: i32,
     movie: Option<MovieDecoder>,
+    #[cfg(target_os = "macos")]
+    av_movie: Option<MacAvMovie>,
     audio_generation: u64,
+}
+
+impl GraphEffectProcess {
+    fn has_movie(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.av_movie.is_some() {
+            return true;
+        }
+        self.movie.is_some()
+    }
+
+    fn set_volume(&mut self, volume: i32) {
+        self.volume = volume;
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = self.av_movie.as_mut() {
+            movie.set_volume(volume);
+        }
+    }
+
+    fn stop(&mut self) {
+        self.active = false;
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = self.av_movie.as_mut() {
+            movie.stop();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -383,6 +495,8 @@ impl GraphEffectRegistry {
                 volume: 128,
                 result: -1,
                 movie: None,
+                #[cfg(target_os = "macos")]
+                av_movie: None,
                 audio_generation: 0,
             },
         );
@@ -420,10 +534,41 @@ impl GraphEffectRegistry {
                 volume: 128,
                 result: -1,
                 movie: Some(movie),
+                #[cfg(target_os = "macos")]
+                av_movie: None,
                 audio_generation: 0,
             },
         );
         0
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn configure_mac_movie(
+        &mut self, handle: i32, archive: String, resource: String,
+        path: std::path::PathBuf, volume: i32,
+    ) -> i32 {
+        let Some(movie) = MacAvMovie::open(path, volume) else {
+            return 2;
+        };
+        self.processes.insert(handle, GraphEffectProcess {
+            archive, resource, parameters: [0; 4],
+            duration_ms: movie.duration_ms(),
+            active: false, paused: false, looping: false,
+            position_ms: 0, volume, result: -1,
+            movie: None, av_movie: Some(movie), audio_generation: 0,
+        });
+        0
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn movie_pixel_buffer(&self, handle: i32) -> Option<(*mut std::ffi::c_void, u32, u32, u64)> {
+        self.processes.get(&handle)?.av_movie.as_ref()?.pixel_buffer()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn movie_frame_revision(&self, handle: i32) -> u64 {
+        self.processes.get(&handle).and_then(|p| p.av_movie.as_ref())
+            .map_or(0, MacAvMovie::frame_revision)
     }
 
     pub(crate) fn configure_resource(
@@ -450,6 +595,8 @@ impl GraphEffectRegistry {
                 volume: 128,
                 result: -1,
                 movie: None,
+                #[cfg(target_os = "macos")]
+                av_movie: None,
                 audio_generation: 0,
             },
         );
@@ -479,6 +626,8 @@ impl GraphEffectRegistry {
                 volume: 128,
                 result: -1,
                 movie: None,
+                #[cfg(target_os = "macos")]
+                av_movie: None,
                 audio_generation: 0,
             },
         );
@@ -497,7 +646,14 @@ impl GraphEffectRegistry {
         process.position_ms = 0;
         process.result = -1;
         process.audio_generation += 1;
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = process.av_movie.as_mut() {
+            movie.set_looping(process.looping);
+            movie.set_volume(process.volume);
+            movie.start();
+        }
         if let Some(movie) = process.movie.as_mut() {
+            #[cfg(not(target_os = "macos"))]
             if let Some(container) = movie.container.as_mut()
                 && container.is_pristine_at_start()
             {
@@ -507,6 +663,8 @@ impl GraphEffectRegistry {
             } else {
                 movie.reset();
             }
+            #[cfg(target_os = "macos")]
+            movie.reset();
         }
         ethornell_vm::GraphEffectInvocation {
             status: 0,
@@ -521,7 +679,7 @@ impl GraphEffectRegistry {
         if !process.active {
             return 1;
         }
-        process.active = false;
+        process.stop();
         0
     }
 
@@ -537,18 +695,27 @@ impl GraphEffectRegistry {
         let Some(process) = self.processes.get_mut(&handle) else {
             return 4;
         };
-        if process.movie.is_none() {
+        if !process.has_movie() {
             return 1;
         }
         let position_ms = position_ms.max(0).min(process.duration_ms.max(0));
         process.position_ms = position_ms;
         process.audio_generation += 1;
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = process.av_movie.as_mut() {
+            movie.seek_ms(position_ms);
+        }
         if let Some(movie) = process.movie.as_mut() {
+            #[cfg(not(target_os = "macos"))]
             if let Some(container) = movie.container.as_mut() {
                 container.seek_to(position_ms);
                 movie.frame_index = container.frame_index();
             } else {
                 let _ = movie.frame_at(position_ms);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = movie.yuv_frame_at(position_ms);
             }
             // A seek on a running graph renders the sample at the new
             // position again.
@@ -561,7 +728,7 @@ impl GraphEffectRegistry {
         let Some(process) = self.processes.get(&handle) else {
             return Err(4);
         };
-        if process.movie.is_none() {
+        if !process.has_movie() {
             return Err(1);
         }
         Ok(process.position_ms)
@@ -571,13 +738,13 @@ impl GraphEffectRegistry {
         let Some(process) = self.processes.get_mut(&handle) else {
             return 4;
         };
-        if process.movie.is_none() {
+        if !process.has_movie() {
             return 1;
         }
         if !(0..=128).contains(&volume) {
             return 3;
         }
-        process.volume = volume;
+        process.set_volume(volume);
         0
     }
 
@@ -588,11 +755,15 @@ impl GraphEffectRegistry {
         let Some(process) = self.processes.get_mut(&handle) else {
             return 4;
         };
-        if process.movie.is_none() {
+        if !process.has_movie() {
             return 1;
         }
         process.looping = looping;
-        process.volume = volume;
+        process.set_volume(volume);
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = process.av_movie.as_mut() {
+            movie.set_looping(looping);
+        }
         0
     }
 
@@ -603,10 +774,14 @@ impl GraphEffectRegistry {
         let Some(process) = self.processes.get_mut(&handle) else {
             return 1;
         };
-        if process.movie.is_none() {
+        if !process.has_movie() {
             return 1;
         }
         process.paused = paused;
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = process.av_movie.as_mut() {
+            movie.set_paused(paused);
+        }
         0
     }
 
@@ -615,7 +790,7 @@ impl GraphEffectRegistry {
             return 4;
         }
         match self.processes.get(&handle) {
-            Some(process) if process.movie.is_some() => {
+            Some(process) if process.has_movie() => {
                 self.processes.remove(&handle);
                 0
             }
@@ -627,13 +802,18 @@ impl GraphEffectRegistry {
     pub(crate) fn movie_playing(&self, handle: i32) -> bool {
         self.processes
             .get(&handle)
-            .is_some_and(|process| process.movie.is_some() && process.active && !process.paused)
+            .is_some_and(|process| process.has_movie() && process.active && !process.paused)
     }
 
     /// The picture size the target's renderer (DCVideoImageSender,
     /// sub_45C1C0) gives the bitmap slot when the graph connects.
     pub(crate) fn movie_size(&self, handle: i32) -> Option<(u32, u32)> {
-        self.processes.get(&handle)?.movie.as_ref()?.size
+        let process = self.processes.get(&handle)?;
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = process.av_movie.as_ref() {
+            return Some(movie.size());
+        }
+        process.movie.as_ref()?.size
     }
 
     /// Decode the already-buffered opening frame before the target creates a
@@ -651,7 +831,7 @@ impl GraphEffectRegistry {
     pub(crate) fn is_movie(&self, handle: i32) -> bool {
         self.processes
             .get(&handle)
-            .is_some_and(|process| process.movie.is_some())
+            .is_some_and(GraphEffectProcess::has_movie)
     }
 
     #[cfg(target_os = "macos")]
@@ -673,6 +853,14 @@ impl GraphEffectRegistry {
             if !process.active || process.paused {
                 continue;
             }
+            #[cfg(target_os = "macos")]
+            if let Some(movie) = process.av_movie.as_mut() {
+                movie.poll();
+                process.position_ms = movie.position_ms();
+                process.duration_ms = movie.duration_ms();
+                process.active = movie.is_playing();
+                continue;
+            }
             let Some(movie) = process.movie.as_mut() else {
                 continue;
             };
@@ -680,7 +868,7 @@ impl GraphEffectRegistry {
                 .position_ms
                 .saturating_add(elapsed_ms.max(0))
                 .min(process.duration_ms.max(0));
-            if gpu_movie == Some(bitmap) && movie.container.is_none() {
+            if gpu_movie == Some(bitmap) && movie.outputs_planar_frames() {
                 if let Some(frame) = movie.yuv_frame_at(process.position_ms) {
                     if frame.format == na_mpeg2_decoder::PixelFormat::Yuv420p
                         && frame.width % 2 == 0 && frame.height % 2 == 0
@@ -692,6 +880,12 @@ impl GraphEffectRegistry {
                 }
             } else if let Some(image) = movie.frame_at(process.position_ms) {
                 updates.push(MovieFrameUpdate { bitmap, image });
+            }
+            #[cfg(target_os = "macos")]
+            if movie.failed {
+                process.active = false;
+                process.result = 2;
+                continue;
             }
             if process.duration_ms > 0 && process.position_ms >= process.duration_ms {
                 if process.looping {
@@ -716,6 +910,11 @@ impl GraphEffectRegistry {
         self.processes
             .iter()
             .filter_map(|(&handle, process)| {
+                #[cfg(target_os = "macos")]
+                if let Some(movie) = process.av_movie.as_ref() {
+                    return Some((handle, process.active, process.position_ms,
+                        Some(movie.frame_revision() as usize)));
+                }
                 let movie = process.movie.as_ref()?;
                 Some((
                     handle,
@@ -756,8 +955,8 @@ impl GraphEffectRegistry {
 
     pub(crate) fn stop_all_movies(&mut self) {
         for process in self.processes.values_mut() {
-            if process.movie.is_some() {
-                process.active = false;
+            if process.has_movie() {
+                process.stop();
                 process.result = 0;
             }
         }
@@ -768,8 +967,8 @@ impl GraphEffectRegistry {
             return 3;
         }
         for process in self.processes.values_mut() {
-            if process.movie.is_some() {
-                process.volume = volume;
+            if process.has_movie() {
+                process.set_volume(volume);
             }
         }
         0
@@ -841,7 +1040,7 @@ fn count_start_codes(bytes: &[u8], code: u8) -> usize {
         .count()
 }
 
-fn sequence_frame_rate(bytes: &[u8]) -> Option<f64> {
+pub(super) fn sequence_frame_rate(bytes: &[u8]) -> Option<f64> {
     const RATES: [f64; 16] = [
         0.0,
         24000.0 / 1001.0,
@@ -868,7 +1067,7 @@ fn sequence_frame_rate(bytes: &[u8]) -> Option<f64> {
 }
 
 /// Horizontal and vertical size of an MPEG-1/2 sequence header (12 bits each).
-fn sequence_frame_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(super) fn sequence_frame_size(bytes: &[u8]) -> Option<(u32, u32)> {
     bytes.windows(7).find_map(|window| {
         let width = (u32::from(window[4]) << 4) | u32::from(window[5] >> 4);
         let height = (u32::from(window[5] & 0x0F) << 8) | u32::from(window[6]);

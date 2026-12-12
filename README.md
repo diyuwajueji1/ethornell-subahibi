@@ -9,7 +9,7 @@ A macOS (Apple Silicon / Metal) fork of [`xmoezzz/ethornell-rs`](https://github.
 ## What This Fork Changes
 
 - **Native Metal 2D backend** (`objc2-metal`) on macOS instead of `wgpu`, with GPU screen filters and single-copy archive texture uploads.
-- **AVFoundation hardware movie playback** for pre-transcoded `.mp4` files in `<game_dir>/movies/`.
+- **Direct archive movie playback** with optional AVFoundation overrides in `<game_dir>/movies/`.
 - **Automatic script encoding detection** across Shift-JIS (CP932), UTF-8 (with or without BOM, including mixed UTF-8 BOM + CP932 patches), Windows-1252, GBK, and Big5, with manual override support.
 - **Language-aware CoreText font fallback** across Japanese, Simplified/Traditional Chinese, Latin, Korean, Cyrillic, and symbols, plus automatic filtering of Shift-JIS codepoint-remapped patch fonts (e.g. `SubahibiFont` / `素晴字体`).
 - **Optional non-destructive bilingual + furigana overlay (`Cmd+L`)** driven by an external TSV dictionary, leaving original `.arc` archives and saves untouched.
@@ -23,7 +23,7 @@ For implementation details (Metal staging blits, `CVMetalTextureCache`, `Graph92
 
 | Edition | Status | Notes |
 | --- | --- | --- |
-| **Subarashiki Hibi 15th Anniversary Edition** (JP & UTF-8 BOM TC Patch) | Verified | ADV/NVL, Metal filters, AVFoundation movies (`op`, `carsed`, `fsmile`, `hill`, `ed_air`), mixed UTF-8 BOM + CP932 decoding, bilingual/furigana overlay, saves |
+| **Subarashiki Hibi 15th Anniversary Edition** (JP & UTF-8 BOM TC Patch) | Verified | ADV/NVL, Metal filters, archive and AVFoundation movies (`op`, `carsed`, `fsmile`, `hill`, `ed_air`), mixed UTF-8 BOM + CP932 decoding, bilingual/furigana overlay, saves |
 | **Subarashiki Hibi Full Voice HD (2018)** (JP) | Verified | Title, CONFIG, LOAD, ADV/NVL, Retina speaker box, and all 5 movies verified |
 | **Wonderful Everyday (English Steam / JAST USA)** | Experimental | Automatic UTF-8 / Windows-1252 detection and English word-wrapped subtitles are implemented, but not yet verified end-to-end on a full playthrough |
 | **GBK / Big5 / UTF-8 localized `.arc` editions** | Experimental | Automatic encoding detection and CoreText CJK fallback are implemented, but not yet verified across all third-party patches |
@@ -37,7 +37,6 @@ For implementation details (Metal staging blits, `CVMetalTextureCache`, `Graph92
 - macOS on Apple Silicon
 - Xcode Command Line Tools (`xcode-select --install`)
 - Rust toolchain (`rustup` / `cargo`)
-- `ffmpeg` (`brew install ffmpeg`) — required currently for movie transcoding
 - Optional: `uv` (`brew install uv`) for generating the bilingual/furigana TSV dictionary
 
 ### 2. Build
@@ -50,9 +49,11 @@ cargo build --release -p ethornell-cli
 
 Binary output: `./target/release/ethornell`.
 
-### 3. Transcode In-Game Movies
+### 3. Optional Movie Overrides
 
-This macOS build currently uses AVFoundation hardware decoding instead of an in-process MPEG-1 decoder. Extract and transcode the 5 `.mpg` movies from your game archives into `<GAME_DIR>/movies/<stem>.mp4`:
+The engine plays the original MPEG-1 video and MP2 soundtrack directly from the game archives. For AVFoundation playback, place a converted movie at `<GAME_DIR>/movies/<stem>.mp4`. The player tries that file first.
+
+To prepare overrides locally with FFmpeg:
 
 ```sh
 GAME_DIR="/path/to/your/Subahibi"
@@ -162,7 +163,6 @@ ruby_color = "auto"         # "auto" (#1E4D7B on light / #9CD2FF on dark) or "#R
 ## Known Limitations
 
 - **Automatic furigana misreadings**: `tools/build_bilingual_dict.py` uses MeCab (`fugashi` + `unidic-lite`). Archaic/literary Japanese, ateji (当て字), poetic readings, and unusual character names can be misread unless explicitly overridden via `--glossary`.
-- **Manual movie transcoding**: Until an in-process MPEG-1 decoder is integrated, opening/ending movies require pre-transcoded `.mp4` files in `<GAME_DIR>/movies/`.
 - **Cross-edition `.sud` saves**: Mid-scene `.sud` save slots are not compatible between Full Voice HD (2018) and 15th Anniversary Edition (`BGI.gdb` gallery/read-flag progress can still be transferred).
 - **Unverified editions**: English (Steam/JAST) and third-party GBK/Big5 builds are marked `Experimental` above and may require setting `[game] encoding_override` on edge-case scripts.
 

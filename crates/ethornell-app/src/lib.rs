@@ -44,11 +44,9 @@ mod graph_config;
 mod font_transform;
 mod game_font;
 mod graph_defaults;
-#[cfg(not(target_os = "macos"))]
 mod graph_effect;
 #[cfg(target_os = "macos")]
-#[path = "graph_effect_macos.rs"]
-mod graph_effect;
+mod streamed_mpeg;
 #[cfg(not(any(target_os = "macos", target_os = "vita", target_os = "horizon")))]
 mod graph_flash;
 #[cfg(any(target_os = "macos", target_os = "vita", target_os = "horizon"))]
@@ -812,6 +810,7 @@ pub(crate) enum MovieBytes {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
 struct SharedFileReader {
     file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
     len: u64,
@@ -1229,7 +1228,6 @@ struct RuntimeTraceApi {
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     archive_decode_counts: BTreeMap<String, u64>,
     gpu_movie_enabled: bool,
-    #[cfg(not(target_os = "macos"))]
     gpu_movie_frame: Option<(i32, u64, std::sync::Arc<na_mpeg2_decoder::Frame>)>,
     #[cfg(all(target_os = "macos", not(feature = "console")))]
     metal_crossfades: BTreeMap<String, mac_scene_crossfade::MacSceneCrossfade>,
@@ -1776,7 +1774,6 @@ impl RuntimeTraceApi {
             #[cfg(all(target_os = "macos", not(feature = "console")))]
             archive_decode_counts: BTreeMap::new(),
             gpu_movie_enabled: false,
-            #[cfg(not(target_os = "macos"))]
             gpu_movie_frame: None,
             #[cfg(all(target_os = "macos", not(feature = "console")))]
             metal_crossfades: BTreeMap::new(),
@@ -2676,9 +2673,14 @@ impl RuntimeTraceApi {
         // Stream uncompressed MP4 containers directly from their archive slice
         // instead of copying them into the 12 MiB MPEG read buffer.
         if let Ok(Some(slice)) = self.manager.open_raw_slice_by_entry(&entry) {
-            let movie = MovieBytes::ArchiveSlice(slice);
-            if movie.probe_mp4() {
-                return Some(movie);
+            #[cfg(target_os = "macos")]
+            return Some(MovieBytes::ArchiveSlice(slice));
+            #[cfg(not(target_os = "macos"))]
+            {
+                let movie = MovieBytes::ArchiveSlice(slice);
+                if movie.probe_mp4() {
+                    return Some(movie);
+                }
             }
         }
         self.movie_read_buffer
@@ -2687,7 +2689,6 @@ impl RuntimeTraceApi {
     }
 
     fn movie_image_for_snapshot(&self, key: &str) -> Option<std::borrow::Cow<'_, DecodedImage>> {
-        #[cfg(not(target_os = "macos"))]
         if let Some((handle, _, frame)) = self.gpu_movie_frame.as_ref()
             && self.active_global_movie_handle() == Some(*handle)
         {
@@ -2703,12 +2704,11 @@ impl RuntimeTraceApi {
         volume: i32,
         handle: i32,
     ) -> Option<(i32, i32)> {
-        #[cfg(not(target_os = "macos"))]
         if self.gpu_movie_frame.as_ref().is_some_and(|(id, _, _)| *id == handle) {
             self.gpu_movie_frame = None;
         }
         #[cfg(target_os = "macos")]
-        {
+        let configured = {
             let game_root = game_root_path(&self.manager);
             let mut movie_path = mac_av_movie::resolve_movie_path(&game_root, resource);
             if movie_path.is_none()
@@ -2716,34 +2716,21 @@ impl RuntimeTraceApi {
             {
                 movie_path = mac_av_movie::resolve_movie_path(&game_root, &entry.entry_name);
             }
-            let movie_path = movie_path?;
-            if self.graph_effects.configure_mac_movie(
-                handle,
-                archive.to_string(),
-                resource.to_string(),
-                movie_path,
-                volume,
-            ) != 0
-            {
-                return None;
-            }
-            let invocation = self.graph_effects.invoke(handle);
-            if invocation.status != 0 {
-                self.graph_effects.release(handle);
-                return None;
-            }
-            let _ = self.graph_effects.set_volume(handle, volume);
-            self.graph_process_handles.insert(handle);
-            return Some((handle, invocation.duration_ms));
-        }
+            movie_path.is_some_and(|path| {
+                self.graph_effects.configure_mac_movie(
+                    handle, archive.into(), resource.into(), path, volume,
+                ) == 0
+            })
+        };
         #[cfg(not(target_os = "macos"))]
-        {
-            #[cfg(feature = "console")]
+        let configured = false;
+        if !configured {
+            #[cfg(all(feature = "console", not(target_os = "macos")))]
             let bytes = {
                 self.sweep_unreferenced_archive_images();
                 self.load_console_movie(archive, resource)?
             };
-            #[cfg(not(feature = "console"))]
+            #[cfg(any(not(feature = "console"), target_os = "macos"))]
             let bytes = read_runtime_movie_bytes(&self.manager, archive, resource)?;
             if self.graph_effects.configure_media(
                 handle,
@@ -2754,15 +2741,15 @@ impl RuntimeTraceApi {
             {
                 return None;
             }
-            let invocation = self.graph_effects.invoke(handle);
-            if invocation.status != 0 {
-                self.graph_effects.release(handle);
-                return None;
-            }
-            let _ = self.graph_effects.set_volume(handle, volume);
-            self.graph_process_handles.insert(handle);
-            Some((handle, invocation.duration_ms))
         }
+        let _ = self.graph_effects.set_volume(handle, volume);
+        let invocation = self.graph_effects.invoke(handle);
+        if invocation.status != 0 {
+            self.graph_effects.release(handle);
+            return None;
+        }
+        self.graph_process_handles.insert(handle);
+        Some((handle, invocation.duration_ms))
     }
 
     /// The DirectShow movie of Graph90:F0 / Graph92:F0 while it plays.
@@ -2796,15 +2783,14 @@ impl RuntimeTraceApi {
             return None;
         }
         let key = format!("runtime:movie:{handle}");
-        #[cfg(target_os = "macos")]
-        let source_size = self
-            .graph_effects
-            .movie_size(handle)
-            .or_else(|| self.graph_images.get(&key).map(|image| (image.width, image.height)))?;
-        #[cfg(not(target_os = "macos"))]
         let source_size = self.gpu_movie_frame.as_ref().filter(|(id, _, _)| *id == handle)
             .map(|(_, _, frame)| (frame.width as u32, frame.height as u32))
-            .or_else(|| self.graph_images.get(&key).map(|image| (image.width, image.height)))?;
+            .or_else(|| self.graph_images.get(&key).map(|image| (image.width, image.height)));
+        #[cfg(target_os = "macos")]
+        let source_size = source_size.or_else(|| {
+            self.graph_effects.movie_pixel_buffer(handle).map(|(_, width, height, _)| (width, height))
+        });
+        let source_size = source_size?;
         let (width, height) = match if self.version_graph.mf_handle==Some(handle) { (0,0) } else { self.global_movie_size } {
             (width, height) if width > 0 && height > 0 => (width as f32, height as f32),
             _ => (self.screen_width as f32, self.screen_height as f32),
@@ -7786,9 +7772,6 @@ impl RuntimeTraceApi {
         self.tick_native_user_state(elapsed_ms);
         self.tick_native_effect_state(elapsed_ms);
         let movie_elapsed_ms = elapsed_ms.min(i32::MAX as u64) as i32;
-        #[cfg(target_os = "macos")]
-        let updates = self.graph_effects.tick_movies(movie_elapsed_ms);
-        #[cfg(not(target_os = "macos"))]
         let updates = {
             let gpu_movie = self.gpu_movie_enabled.then(|| self.active_global_movie_handle()).flatten();
             let (updates, yuv) = self.graph_effects.tick_movie_frames(movie_elapsed_ms, gpu_movie);
@@ -7804,7 +7787,6 @@ impl RuntimeTraceApi {
             updates
         };
         for update in updates {
-            #[cfg(not(target_os = "macos"))]
             if self.gpu_movie_frame.as_ref().is_some_and(|(id, _, _)| *id == update.bitmap) {
                 self.gpu_movie_frame = None;
             }
@@ -28275,6 +28257,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 }
                 // sub_466B20 / sub_465F80: a missing file prompts for the
                 // media; without a media root that is a script error.
+                #[cfg(not(target_os = "macos"))]
                 if !self.cached_file_exists("", &resource) {
                     return Err(ethornell_vm::VmError::Runtime(format!(
                         "指定された動画ファイル [ {resource} ] は存在しません"
