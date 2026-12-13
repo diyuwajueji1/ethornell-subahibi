@@ -67,6 +67,17 @@ const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = 0x4247_5241; // 'BGRA'
 const AV_PLAYER_ACTION_AT_ITEM_END_PAUSE: isize = 1;
 const AV_PLAYER_ITEM_STATUS_FAILED: isize = 2;
 
+// Opaque pointee for the Objective-C CVPixelBufferRef return type.
+#[repr(C)]
+struct RawCvBuffer {
+    _opaque: [u8; 0],
+}
+
+// SAFETY: CoreVideo encodes CVPixelBufferRef as a pointer to __CVBuffer.
+unsafe impl RefEncode for RawCvBuffer {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CVBuffer", &[]));
+}
+
 /// Owned CoreVideo `CVPixelBufferRef` released automatically on drop.
 struct CvPixelBuffer(NonNull<c_void>);
 
@@ -204,9 +215,10 @@ impl MacAvMovie {
                     msg_send![class!(NSNumber), numberWithUnsignedInt: K_CV_PIXEL_FORMAT_TYPE_32_BGRA];
                 let metal_yes: Retained<AnyObject> =
                     msg_send![class!(NSNumber), numberWithBool: Bool::YES];
-                let keys: [*const c_void; 2] = [
-                    kCVPixelBufferPixelFormatTypeKey,
-                    kCVPixelBufferMetalCompatibilityKey,
+                // These CoreVideo NSString constants are Objective-C dictionary keys.
+                let keys: [*const AnyObject; 2] = [
+                    kCVPixelBufferPixelFormatTypeKey.cast(),
+                    kCVPixelBufferMetalCompatibilityKey.cast(),
                 ];
                 let vals: [*const AnyObject; 2] =
                     [Retained::as_ptr(&fmt_num), Retained::as_ptr(&metal_yes)];
@@ -230,7 +242,7 @@ impl MacAvMovie {
                 let player = player?;
                 let _: () =
                     msg_send![&*player, setActionAtItemEnd: AV_PLAYER_ACTION_AT_ITEM_END_PAUSE];
-                let gain = crate::native_audio_volume(volume);
+                let gain = crate::native_audio_volume(volume) as f32;
                 let _: () = msg_send![&*player, setVolume: gain];
 
                 tracing::info!(
@@ -304,7 +316,7 @@ impl MacAvMovie {
 
     pub(crate) fn set_volume(&mut self, volume: i32) {
         self.volume = volume;
-        let gain = crate::native_audio_volume(volume);
+        let gain = crate::native_audio_volume(volume) as f32;
         autoreleasepool(|_| {
             // SAFETY: `self.player` is a live `AVPlayer`; `setVolume:` takes `f32`.
             unsafe {
@@ -407,12 +419,12 @@ impl MacAvMovie {
                 let has_new: Bool =
                     msg_send![&*self.output, hasNewPixelBufferForItemTime: cur_time];
                 if has_new.as_bool() {
-                    let raw_pb: *mut c_void = msg_send![
+                    let raw_pb: *mut RawCvBuffer = msg_send![
                         &*self.output,
                         copyPixelBufferForItemTime: cur_time,
                         itemTimeForDisplay: std::ptr::null_mut::<CMTime>()
                     ];
-                    if let Some(pb) = CvPixelBuffer::from_owned_raw(raw_pb) {
+                    if let Some(pb) = CvPixelBuffer::from_owned_raw(raw_pb.cast()) {
                         let (w, h) = pb.size();
                         if w > 0 && h > 0 {
                             self.width = w;
