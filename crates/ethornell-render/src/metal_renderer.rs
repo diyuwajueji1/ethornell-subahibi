@@ -1,10 +1,11 @@
 use crate::shared::{
-    apply_text_glow, game_clip_to_scissor_in, presentation_viewport, rasterize_text_with_cache,
+    GlyphBitmapCache, apply_text_glow, game_clip_to_scissor_in, presentation_viewport, rasterize_text_with_cache,
     validate_rgba, viewport_to_virtual_point,
 };
 use crate::{FontFallback, PresentationScale, RenderCommand, TextGlow, TextStyleSpan, TextureHandle, TextureId};
 use ab_glyph::FontArc;
 use block2::RcBlock;
+use dispatch2::{DispatchObject, DispatchRetained, DispatchSource};
 use ethornell_core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
 use ethornell_image::DecodedImage;
 use objc2::rc::{Retained, autoreleasepool};
@@ -29,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(feature = "desktop-window")]
@@ -378,10 +379,49 @@ impl SubmissionTracker {
     }
 }
 
+// The dispatch callback never touches Metal objects. The window loop
+// consumes its signal between frames, including on quiet dialogue ticks.
+struct MemoryPressure {
+    source: DispatchRetained<DispatchSource>,
+    pending: Arc<AtomicBool>,
+}
+
+impl MemoryPressure {
+    fn new() -> Self {
+        use dispatch2::dispatch_source_memorypressure_flags_t as Flags;
+        let mask = Flags::DISPATCH_MEMORYPRESSURE_WARN.0 | Flags::DISPATCH_MEMORYPRESSURE_CRITICAL.0;
+        let pending = Arc::new(AtomicBool::new(false));
+        let signal = pending.clone();
+        let block = RcBlock::new(move || signal.store(true, Ordering::Release));
+        // SAFETY: the memory pressure type is a process-lifetime libdispatch
+        // constant. Its handle is zero. Dispatch copies the block, which
+        // captures only an owned thread-safe flag on the default queue.
+        let source = unsafe {
+            let ty = std::ptr::addr_of!(dispatch2::_dispatch_source_type_memorypressure).cast_mut();
+            let source = DispatchSource::new(ty, 0, mask as usize, None);
+            source.set_event_handler_with_block(RcBlock::as_ptr(&block) as dispatch2::dispatch_block_t);
+            source.activate();
+            source
+        };
+        Self { source, pending }
+    }
+
+    fn take(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for MemoryPressure {
+    fn drop(&mut self) {
+        self.source.cancel();
+    }
+}
+
 struct TrackedBuffer {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     capacity: usize,
     last_used_submission: u64,
+    last_used: Instant,
 }
 
 struct BufferPool {
@@ -450,6 +490,7 @@ impl BufferPool {
                 buffer,
                 capacity: alloc_size,
                 last_used_submission: 0,
+                last_used: Instant::now(),
             });
             let idx = self.slots.len() - 1;
             tracing::trace!(pool = self.label, slot = idx, size = alloc_size, "allocated Metal buffer slot");
@@ -503,6 +544,28 @@ impl BufferPool {
 
     fn mark_used(&mut self, slot: usize, submission_id: u64) {
         self.slots[slot].last_used_submission = submission_id;
+        self.slots[slot].last_used = Instant::now();
+    }
+
+    // Only called between frames. No live slot indices may cross this call.
+    fn trim(&mut self, now: Instant, completed: u64, pressure: bool) {
+        let mut warm = 0;
+        self.slots.retain(|slot| {
+            if slot.last_used_submission > completed {
+                return true;
+            }
+            if pressure {
+                return false;
+            }
+            if now.saturating_duration_since(slot.last_used) < Duration::from_secs(30) {
+                return true;
+            }
+            if slot.capacity <= 2 * 1024 * 1024 && warm < 2 {
+                warm += 1;
+                return true;
+            }
+            false
+        });
     }
 }
 
@@ -559,6 +622,7 @@ pub struct Renderer<'w> {
     nearest_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     textures: BTreeMap<TextureId, TextureRecord>,
     text_cache: BTreeMap<TextCacheKey, TextureHandle>,
+    glyph_cache: GlyphBitmapCache,
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
     font: FontArc,
@@ -569,6 +633,8 @@ pub struct Renderer<'w> {
     surface_config_pending: bool,
     vertex_pool: BufferPool,
     upload_pool: BufferPool,
+    pressure: MemoryPressure,
+    last_trim: Instant,
     screen_filters: BTreeMap<TextureId, ScreenFilter>,
     screen_filter_targets: Option<ScreenFilterTargets>,
     movie_yuv: Option<MovieYuv>,
@@ -675,6 +741,7 @@ impl<'w> Renderer<'w> {
             nearest_sampler,
             textures: BTreeMap::new(),
             text_cache: BTreeMap::new(),
+            glyph_cache: GlyphBitmapCache::default(),
             next_texture_id: 1,
             commands: Vec::new(),
             font,
@@ -685,6 +752,8 @@ impl<'w> Renderer<'w> {
             surface_config_pending: true,
             vertex_pool: BufferPool::new(VERTEX_BUFFER_SLOTS, "vertex"),
             upload_pool: BufferPool::new(UPLOAD_STAGING_SLOTS, "upload"),
+            pressure: MemoryPressure::new(),
+            last_trim: Instant::now(),
             screen_filters: BTreeMap::new(),
             screen_filter_targets: None,
             movie_yuv: None,
@@ -700,7 +769,10 @@ impl<'w> Renderer<'w> {
 
     pub fn set_font_fallback(&mut self, fallback: FontFallback) {
         self.font_fallback = fallback;
-        self.text_cache.clear();
+        for (_, handle) in std::mem::take(&mut self.text_cache) {
+            self.textures.remove(&handle.id);
+        }
+        self.glyph_cache = GlyphBitmapCache::default();
         self.present_pending = true;
     }
 
@@ -839,6 +911,10 @@ impl<'w> Renderer<'w> {
             self.remove_texture(movie.output.id);
         }
         if let Some(cv) = self.movie_cv_cache.as_mut() {
+            cv.reclaim(self.tracker.completed());
+            if cv.active_cv_tex.is_none() {
+                return;
+            }
             let id = cv.texture_id;
             let last_sub = self
                 .textures
@@ -851,7 +927,6 @@ impl<'w> Renderer<'w> {
                 }
                 // Otherwise `cv_tex` drops immediately and calls `CFRelease`.
             }
-            cv.reclaim(self.tracker.completed());
             cv.flush();
         }
     }
@@ -1357,6 +1432,23 @@ impl<'w> Renderer<'w> {
         Ok(TextureHandle { id, width, height })
     }
 
+    pub fn trim_idle_buffers(&mut self, now: Instant) {
+        let pressure = self.pressure.take();
+        if !pressure && now.saturating_duration_since(self.last_trim) < Duration::from_secs(5) {
+            return;
+        }
+        self.last_trim = now;
+        let completed = self.tracker.completed();
+        self.upload_pool.trim(now, completed, pressure);
+        self.vertex_pool.trim(now, completed, pressure);
+        if pressure {
+            self.glyph_cache = GlyphBitmapCache::default();
+        }
+        if let Some(cv) = self.movie_cv_cache.as_mut() {
+            cv.reclaim(completed);
+        }
+    }
+
     pub fn invalidate_presentation(&mut self) {
         self.surface_config_pending = true;
         self.present_pending = true;
@@ -1564,7 +1656,7 @@ impl<'w> Renderer<'w> {
                             raster_pitch,
                             color,
                             &styles,
-                            None,
+                            Some(&mut self.glyph_cache),
                         );
                         if let Some(glow) = raster_glow {
                             image = apply_text_glow(&image, glow);
@@ -1842,6 +1934,7 @@ impl<'w> Renderer<'w> {
             && sy > 1.001
             && self.screen_filters.is_empty()
             && self.movie_yuv.is_none()
+            && !self.movie_cv_cache.as_ref().is_some_and(|cv| cv.active_cv_tex.is_some())
             && commands[split..]
                 .iter()
                 .all(|(_, c)| matches!(c, RenderCommand::DrawText { .. }));
@@ -2860,6 +2953,30 @@ mod tests {
         assert!(reuse2 == 0 || reuse2 == 1);
         assert_ne!(reuse, reuse2);
         assert!(pool.slots[reuse2].capacity >= 8192);
+    }
+
+    #[test]
+    fn trim_idle_buffers_preserves_gpu_work_and_bounds_warm_slots() {
+        let device = MTLCreateSystemDefaultDevice().expect("Metal device available");
+        let tracker = SubmissionTracker::new();
+        let mut pool = BufferPool::new(5, "trim-test");
+        for (index, size) in [128, 128, 128, 4 << 20, 4 << 20].into_iter().enumerate() {
+            let slot = pool.acquire(&device, size, &tracker).unwrap();
+            pool.mark_used(slot, index as u64 + 1);
+        }
+        let now = Instant::now();
+        pool.trim(now, 4, false);
+        assert_eq!(pool.slots.len(), 5);
+        pool.trim(now + Duration::from_secs(31), 4, false);
+        assert_eq!(pool.slots.len(), 3);
+        let pressure = MemoryPressure::new();
+        pressure.pending.store(true, Ordering::Release);
+        pool.trim(now, 4, pressure.take());
+        assert!(!pressure.take());
+        assert_eq!(pool.slots.len(), 1);
+        assert_eq!(pool.slots[0].last_used_submission, 5);
+        pool.trim(now, 5, true);
+        assert!(pool.slots.is_empty());
     }
 
     #[test]

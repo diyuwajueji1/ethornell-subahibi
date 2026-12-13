@@ -544,6 +544,8 @@ impl ApplicationHandler for WindowApp {
                 // pass for this host main-loop iteration. Presentation remains
                 // paced at roughly 16 ms; it is not the VM time quantum.
                 let frame_now = Instant::now();
+                #[cfg(all(target_os = "macos", not(feature = "console")))]
+                renderer.trim_idle_buffers(frame_now);
                 let host_clock_ms = frame_now
                     .saturating_duration_since(*host_clock_origin)
                     .as_millis()

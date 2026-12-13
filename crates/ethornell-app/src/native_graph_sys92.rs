@@ -137,7 +137,7 @@ impl RuntimeTraceApi {
                             && let Ok(bytes) = self.manager.read_by_entry_raw(&entry)
                             && let Some(cache) = self.graph_dc_cache.as_mut()
                         {
-                            cache.store(Some(&archive), Some(name), &bytes, now);
+                            cache.store_owned(Some(&archive), Some(name), bytes, now);
                         }
                     }
                 }

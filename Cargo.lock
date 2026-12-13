@@ -1391,6 +1391,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.0",
+ "block2 0.6.2",
  "objc2 0.6.4",
 ]
 
@@ -1718,6 +1719,7 @@ dependencies = [
  "block2 0.6.2",
  "bytemuck",
  "core-foundation 0.10.1",
+ "dispatch2",
  "ethornell-core",
  "ethornell-image",
  "objc2 0.6.4",

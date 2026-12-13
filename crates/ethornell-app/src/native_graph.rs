@@ -4667,13 +4667,11 @@ impl RuntimeTraceApi {
                 let key = (Some(namespace.to_ascii_lowercase()), name.to_ascii_lowercase());
                 // sub_401CE0: the BG registry first, then the DCCache.
                 #[cfg(target_os = "macos")]
-                self.finish_mac_bitmap_preload(&key);
-                let bytes = if consume {
-                    self.graph_blob_cache.remove(&key)
-                } else {
-                    self.graph_blob_cache.get(&key).cloned()
-                }
-                .or_else(|| {
+                self.finish_mac_bitmap_preload(&key, true);
+                let consumed = if consume { self.graph_blob_cache.remove(&key) } else { None };
+                let bytes = consumed.as_deref().or_else(|| {
+                    self.graph_blob_cache.get(&key).map(Vec::as_slice)
+                }).or_else(|| {
                     let now = self.clock_base_ms.wrapping_add(self.engine_time_ms as u32);
                     self.graph_dc_cache
                         .as_mut()
@@ -4682,8 +4680,8 @@ impl RuntimeTraceApi {
                 // sub_402330: the BG's own pixel format (sub_401C10).
                 let loaded = bytes
                     .and_then(|bytes| {
-                        let format = crate::image_buffer_format(&bytes);
-                        decode_image(&bytes).ok().map(|image| (image, format))
+                        let format = crate::image_buffer_format(bytes);
+                        decode_image(bytes).ok().map(|image| (image, format))
                     })
                     .map(|(image, format)| {
                         self.store_runtime_bitmap(bitmap, image, format);

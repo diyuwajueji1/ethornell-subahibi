@@ -4,7 +4,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::NSObject;
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication,
     NSBackingStoreType, NSEventModifierFlags, NSMenuItem, NSPanel, NSTextField,
     NSWindowStyleMask, NSWorkspace,
 };
@@ -58,7 +58,7 @@ impl MacTools {
             {
                 for (title, key, action, modifiers) in [
                     (
-                        "Settings…",
+                        "Save Location…",
                         ",",
                         sel!(ethornellSettings:),
                         NSEventModifierFlags::Command,
@@ -98,34 +98,20 @@ impl MacTools {
         let mtm = self.mtm();
         autoreleasepool(|_| {
             let alert = NSAlert::new(mtm);
-            let portable = match storage.portable() {
-                Ok(mode) => mode,
-                Err(error) => {
-                    show_error(mtm, &error.to_string());
-                    return;
-                }
-            };
-            let path = if portable { &storage.source } else { &storage.user };
-            alert.setMessageText(&NSString::from_str("Save Data"));
+            // Report this session's root even if config.toml changed after launch.
+            let isolated = super::file_policy::restricted();
+            let path = if isolated { &storage.user } else { &storage.source };
+            alert.setMessageText(&NSString::from_str("Save Location"));
             alert.setInformativeText(&NSString::from_str(&format!(
-                "{}\n{}\n\nMode changes take effect after restart. Each mode keeps its own saves.",
-                if portable { "Portable" } else { "Isolated" },
+                "{}\n{}\n\n{}",
+                if isolated { "Isolated folder" } else { "Game folder" },
                 path.display(),
+                "To change this after restart, set portable under [storage] in the game’s config.toml. Use true for the game folder or false for isolated saves.",
             )));
             alert.addButtonWithTitle(&NSString::from_str("Open in Finder"));
-            alert.addButtonWithTitle(&NSString::from_str(if portable {
-                "Use Isolated Saves"
-            } else {
-                "Use Portable Saves"
-            }));
             alert.addButtonWithTitle(&NSString::from_str("Done"));
-            let response = alert.runModal();
-            if response == NSAlertFirstButtonReturn {
+            if alert.runModal() == NSAlertFirstButtonReturn {
                 open_path(path);
-            } else if response == NSAlertSecondButtonReturn
-                && let Err(error) = storage.set_portable(!portable)
-            {
-                show_error(mtm, &error.to_string());
             }
         });
     }
@@ -208,14 +194,5 @@ fn open_path(path: &Path) {
     autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         NSWorkspace::sharedWorkspace().openURL(&url);
-    });
-}
-
-fn show_error(mtm: MainThreadMarker, text: &str) {
-    autoreleasepool(|_| {
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str("Save Data"));
-        alert.setInformativeText(&NSString::from_str(text));
-        alert.runModal();
     });
 }

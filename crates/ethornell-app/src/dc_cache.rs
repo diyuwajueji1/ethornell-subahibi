@@ -26,7 +26,15 @@ impl DcCache {
     /// sub_446310: refused when empty or larger than half the budget; a
     /// duplicate key is stored again rather than replaced.
     pub(crate) fn store(&mut self, namespace: Option<&str>, name: Option<&str>, bytes: &[u8], now: u32) -> bool {
-        let size = bytes.len() as u32;
+        self.store_with(namespace, name, bytes.len(), now, || bytes.to_vec())
+    }
+
+    pub(crate) fn store_owned(&mut self, namespace: Option<&str>, name: Option<&str>, bytes: Vec<u8>, now: u32) -> bool {
+        self.store_with(namespace, name, bytes.len(), now, || bytes)
+    }
+
+    fn store_with(&mut self, namespace: Option<&str>, name: Option<&str>, len: usize, now: u32, bytes: impl FnOnce() -> Vec<u8>) -> bool {
+        let Ok(size) = u32::try_from(len) else { return false };
         if size == 0 || size > self.budget >> 1 {
             return false;
         }
@@ -38,7 +46,7 @@ impl DcCache {
         self.entries.insert(0, Entry {
             namespace: namespace.map(str::to_owned),
             name: name.map(str::to_owned),
-            bytes: bytes.to_vec(),
+            bytes: bytes(),
             time: now,
         });
         self.used = self.used.wrapping_add(size);
@@ -57,16 +65,15 @@ impl DcCache {
     }
 
     /// sub_446430: exact (case-sensitive) key match, null matching null.
-    pub(crate) fn lookup(&mut self, namespace: Option<&str>, name: Option<&str>, now: u32) -> Option<Vec<u8>> {
+    pub(crate) fn lookup(&mut self, namespace: Option<&str>, name: Option<&str>, now: u32) -> Option<&[u8]> {
         let index = self
             .entries
             .iter()
             .position(|entry| entry.namespace.as_deref() == namespace && entry.name.as_deref() == name)?;
         let mut entry = self.entries.remove(index);
         entry.time = now;
-        let bytes = entry.bytes.clone();
         self.entries.insert(0, entry);
-        Some(bytes)
+        Some(&self.entries[0].bytes)
     }
 }
 
@@ -75,12 +82,23 @@ mod tests {
     use super::DcCache;
 
     #[test]
+    fn transfers_and_looks_up_the_same_allocation() {
+        let mut cache = DcCache::new(32);
+        let bytes = vec![7; 12];
+        let original = bytes.as_ptr();
+        assert!(cache.store_owned(None, Some("bg"), bytes, 1));
+        for tick in 2..5 {
+            assert_eq!(cache.lookup(None, Some("bg"), tick).unwrap().as_ptr(), original);
+        }
+    }
+
+    #[test]
     fn store_evicts_least_recently_used_and_lookup_refreshes() {
         let mut cache = DcCache::new(8);
         assert!(!cache.store(Some("a"), Some("x"), &[1; 5], 0), "over half the budget");
         assert!(cache.store(Some("a"), Some("1"), &[1; 4], 1));
         assert!(cache.store(Some("a"), Some("2"), &[2; 4], 2));
-        assert_eq!(cache.lookup(Some("a"), Some("1"), 3), Some(vec![1; 4]));
+        assert_eq!(cache.lookup(Some("a"), Some("1"), 3), Some(&[1; 4][..]));
         assert!(cache.store(Some("a"), Some("3"), &[3; 4], 4));
         assert!(cache.lookup(Some("a"), Some("2"), 5).is_none());
         assert!(cache.lookup(Some("a"), Some("1"), 6).is_some());

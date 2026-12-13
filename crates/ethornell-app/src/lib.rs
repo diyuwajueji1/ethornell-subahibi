@@ -24662,6 +24662,11 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
     }
 
+    #[cfg(target_os = "macos")]
+    fn commit_stream_on_close(&self, path: &str) -> bool {
+        !file_policy::restricted() && mac_storage::is_save(Path::new(path))
+    }
+
     fn write_file_bytes(&mut self, path: &str, bytes: &[u8]) -> bool {
         if let Some(policy) = file_policy::active() {
             let result = policy.atomic_write(path, bytes);
@@ -24687,6 +24692,13 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         };
         // CreateFileA(CREATE_ALWAYS) in sub_42D940: a missing parent
         // directory fails the write.
+        #[cfg(target_os = "macos")]
+        let result = if mac_storage::is_save(&path) {
+            mac_storage::write_save(&path, bytes)
+        } else {
+            std::fs::write(&path, bytes)
+        };
+        #[cfg(not(target_os = "macos"))]
         let result = std::fs::write(&path, bytes);
         let ok = result.is_ok();
         // Scripts probe saves through absolute paths and configured roots as
@@ -28844,15 +28856,17 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     resource_name.to_ascii_lowercase(),
                 );
                 #[cfg(target_os = "macos")]
-                self.finish_mac_bitmap_preload(&preload_key);
+                let ready = self.finish_mac_bitmap_preload(&preload_key, self.graph_dc_cache.is_some());
+                #[cfg(not(target_os = "macos"))]
+                let ready = false;
                 let preloaded = match self.graph_blob_cache.remove(&preload_key) {
                     Some(bytes) => {
                         if let Some(cache) = self.graph_dc_cache.as_mut() {
-                            cache.store(Some(&archive_name), Some(&resource_name), &bytes, now);
+                            cache.store_owned(Some(&archive_name), Some(&resource_name), bytes, now);
                         }
                         true
                     }
-                    None => self.graph_dc_cache.as_mut().is_some_and(|cache| {
+                    None => ready || self.graph_dc_cache.as_mut().is_some_and(|cache| {
                         cache
                             .lookup(Some(&archive_name), Some(&resource_name), now)
                             .is_some()
@@ -28868,7 +28882,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     && let Ok(bytes) = self.manager.read_by_entry_raw(&entry)
                     && let Some(cache) = self.graph_dc_cache.as_mut()
                 {
-                    cache.store(Some(&archive_name), Some(&resource_name), &bytes, now);
+                    cache.store_owned(Some(&archive_name), Some(&resource_name), bytes, now);
                 }
                 let loaded =
                     self.load_graph_image_resource(target_id, &archive_name, &resource_name);

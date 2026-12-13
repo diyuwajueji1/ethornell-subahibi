@@ -2,7 +2,7 @@ use crate::{FontFallback, FontProvider, TextureId};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use ethornell_core::{EthornellError, Result};
 use ethornell_image::DecodedImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphCacheKey {
@@ -10,8 +10,8 @@ struct GlyphCacheKey {
     glyph_id: u16,
     scale_x: u32,
     scale_y: u32,
-    sub_x: u8,
-    sub_y: u8,
+    sub_x: u32,
+    sub_y: u32,
 }
 
 struct CachedGlyph {
@@ -28,40 +28,60 @@ struct CachedGlyph {
 #[derive(Default)]
 pub(crate) struct GlyphBitmapCache {
     entries: HashMap<GlyphCacheKey, CachedGlyph>,
+    insertion_order: VecDeque<GlyphCacheKey>,
+    coverage_bytes: usize,
 }
 
 impl GlyphBitmapCache {
     const MAX_ENTRIES: usize = 2048;
+    const MAX_COVERAGE: usize = 4 * 1024 * 1024;
+
+    fn insert(&mut self, key: GlyphCacheKey, glyph: CachedGlyph) {
+        // Evict incrementally. A long message must not flush the entire cache.
+        let bytes = glyph.coverage.len();
+        while self.entries.len() >= Self::MAX_ENTRIES
+            || self.coverage_bytes + bytes > Self::MAX_COVERAGE
+        {
+            let Some(old) = self.insertion_order.pop_front() else { break };
+            if let Some(entry) = self.entries.remove(&old) {
+                self.coverage_bytes -= entry.coverage.len();
+            }
+        }
+        self.coverage_bytes += bytes;
+        self.insertion_order.push_back(key);
+        self.entries.insert(key, glyph);
+    }
 
     fn get_or_rasterize(
         &mut self,
         font: &FontArc,
         glyph_id: ab_glyph::GlyphId,
         scale: PxScale,
-        sub_x: u8,
-        sub_y: u8,
-    ) -> &CachedGlyph {
+        sub_x: f32,
+        sub_y: f32,
+    ) -> Option<&CachedGlyph> {
         let key = GlyphCacheKey {
             font_ptr: font.font_data().as_ptr() as usize,
             glyph_id: glyph_id.0,
             scale_x: scale.x.to_bits(),
             scale_y: scale.y.to_bits(),
-            sub_x,
-            sub_y,
+            sub_x: sub_x.to_bits(),
+            sub_y: sub_y.to_bits(),
         };
         if !self.entries.contains_key(&key) {
-            if self.entries.len() >= Self::MAX_ENTRIES {
-                self.entries.clear();
-            }
             let glyph = glyph_id.with_scale_and_position(
                 scale,
-                ab_glyph::point(f32::from(sub_x) * 0.25, f32::from(sub_y) * 0.25),
+                ab_glyph::point(sub_x, sub_y),
             );
             let cached = if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 let bw = bounds.width().ceil().max(0.0) as u32;
                 let bh = bounds.height().ceil().max(0.0) as u32;
-                let mut coverage = vec![0u8; bw as usize * bh as usize];
+                let bytes = (bw as usize).checked_mul(bh as usize)?;
+                if bytes > Self::MAX_COVERAGE {
+                    return None;
+                }
+                let mut coverage = vec![0u8; bytes];
                 outlined.draw(|gx, gy, cov| {
                     if gx < bw && gy < bh {
                         coverage[gy as usize * bw as usize + gx as usize] =
@@ -84,9 +104,9 @@ impl GlyphBitmapCache {
                     coverage: Vec::new(),
                 }
             };
-            self.entries.insert(key, cached);
+            self.insert(key, cached);
         }
-        &self.entries[&key]
+        self.entries.get(&key)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -361,6 +381,13 @@ pub(crate) fn rasterize_text(
     rasterize_text_with_cache(font, fallback, text, px_height, line_pitch, color, styles, None)
 }
 
+fn glyph_origin(position: f32) -> (i32, f32) {
+    // Retain the exact Retina phase. Console backends keep quarter-pixel keys.
+    #[cfg(not(all(target_os = "macos", not(feature = "native-gpu"))))]
+    let position = (position * 4.0).round() * 0.25;
+    (position.floor() as i32, position - position.floor())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_text_with_cache(
     font: &FontArc,
@@ -413,9 +440,7 @@ pub(crate) fn rasterize_text_with_cache(
     for (line_index, line) in lines.iter().enumerate() {
         let baseline_y =
             (line_index as f32 * line_pitch).round() + FontProvider::cell_ascent(font, px_height);
-        let qy = (baseline_y * 4.0).round() as i32;
-        let origin_y = qy.div_euclid(4);
-        let sub_y = qy.rem_euclid(4) as u8;
+        let (origin_y, sub_y) = glyph_origin(baseline_y);
         let mut cursor_x = 0.0f32;
         for ch in line.chars() {
             let style = if styles.is_empty() {
@@ -436,13 +461,14 @@ pub(crate) fn rasterize_text_with_cache(
                 .unwrap_or(base_rgba);
             let resolved = fallback.resolve_for_lang(font, ch, lang);
             let scale = resolved.scale(px_height);
-            let qx = (cursor_x * 4.0).round() as i32;
-            let origin_x = qx.div_euclid(4);
-            let sub_x = qx.rem_euclid(4) as u8;
+            // Filtering on Metal samples RGB even along fully transparent
+            // edges. Keep those texels consistent with uncached ab_glyph.
+            const KEEP_RGB: bool = cfg!(all(target_os = "macos", not(feature = "native-gpu")));
+            let (origin_x, sub_x) = glyph_origin(cursor_x);
             let advance = resolved.advance(px_height);
-            if let Some(cache) = glyph_cache.as_deref_mut() {
-                let cached =
-                    cache.get_or_rasterize(&resolved.font, resolved.id, scale, sub_x, sub_y);
+            if let Some(cache) = glyph_cache.as_deref_mut()
+                && let Some(cached) = cache.get_or_rasterize(&resolved.font, resolved.id, scale, sub_x, sub_y)
+            {
                 let bw = cached.width as usize;
                 let bh = cached.height as usize;
                 if bw > 0 && bh > 0 {
@@ -464,16 +490,14 @@ pub(crate) fn rasterize_text_with_cache(
                                 let dst_row = &mut dst_px[dst_row_start..dst_row_start + (x_end - x_start)];
                                 if color_a == 255 {
                                     for (&cov, dst) in src_row.iter().zip(dst_row.iter_mut()) {
-                                        if cov != 0 && cov >= dst[3] {
+                                        if (KEEP_RGB || cov != 0) && cov >= dst[3] {
                                             *dst = [rgba_color[0], rgba_color[1], rgba_color[2], cov];
                                         }
                                     }
                                 } else {
                                     let ca = u32::from(color_a);
                                     for (&cov, dst) in src_row.iter().zip(dst_row.iter_mut()) {
-                                        if cov == 0 {
-                                            continue;
-                                        }
+                                        if !KEEP_RGB && cov == 0 { continue; }
                                         let prod = u32::from(cov) * ca + 127;
                                         let alpha = ((prod + 1 + (prod >> 8)) >> 8) as u8;
                                         if alpha >= dst[3] {
@@ -499,9 +523,7 @@ pub(crate) fn rasterize_text_with_cache(
                             let src_row = &cached.coverage[gy * bw..(gy + 1) * bw];
                             let dst_row = &mut dst_px[py as usize * dst_w..(py as usize + 1) * dst_w];
                             for (gx, &cov) in src_row.iter().enumerate() {
-                                if cov == 0 {
-                                    continue;
-                                }
+                                if !KEEP_RGB && cov == 0 { continue; }
                                 let alpha = if rgba_color[3] == 255 {
                                     cov
                                 } else {
@@ -666,6 +688,44 @@ fn measure_line(
 #[cfg(test)]
 mod font_size_tests {
     use super::*;
+
+    #[test]
+    fn glyph_eviction_preserves_recent_entries_and_budget() {
+        let mut cache = GlyphBitmapCache::default();
+        for id in 0..2049 {
+            cache.insert(GlyphCacheKey {
+                font_ptr: 0, glyph_id: id, scale_x: 0, scale_y: 0, sub_x: 0, sub_y: 0,
+            }, CachedGlyph {
+                min_x: 0, min_y: 0, width: 64, height: 64, coverage: vec![0; 4096],
+            });
+        }
+        assert_eq!(cache.coverage_bytes, GlyphBitmapCache::MAX_COVERAGE);
+        assert_eq!(cache.entries.len(), 1024);
+        assert_eq!(cache.insertion_order.front().unwrap().glyph_id, 1025);
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "native-gpu")))]
+    #[test]
+    fn retina_reveal_reuses_glyphs_without_changing_layout() {
+        let font = load_system_cjk_font().unwrap();
+        let fallback = FontFallback::default();
+        let mut cache = GlyphBitmapCache::default();
+        for size in [24.0, 40.8, 51.0] {
+            for text in ["日", "日本語", "日本語 ABC\n台詞とルビ"] {
+                let color = [1.0; 4];
+                let expected = rasterize_text(&font, &fallback, text, size, None, color, &[]);
+                let actual = rasterize_text_with_cache(&font, &fallback, text, size, None, color, &[], Some(&mut cache));
+                assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+                let max_error = actual.rgba.iter().zip(&expected.rgba).map(|(a,b)| a.abs_diff(*b)).max().unwrap();
+                assert!(max_error <= 1, "size={size}, max_error={max_error}");
+                let count = cache.entries.len();
+                let repeated = rasterize_text_with_cache(&font, &fallback, text, size, None, color, &[], Some(&mut cache));
+                assert!(count > 0);
+                assert_eq!(cache.entries.len(), count);
+                assert!(actual.rgba == repeated.rgba);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires ETHORNELL_FONT_TEST_SOURCE pointing to a runtime CJK font"]

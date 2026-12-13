@@ -660,6 +660,12 @@ pub trait SysApi {
     /// Sleep(ms) on the script thread.
     fn sleep_ms(&mut self, _ms: u32) {}
 
+    /// Opt in only for host save formats that need a single commit after
+    /// multiple transfers. Ordinary streams keep their immediate writes.
+    fn commit_stream_on_close(&self, _path: &str) -> bool {
+        false
+    }
+
     /// Final IO boundary: enforce the host's user-write root policy, commit via
     /// same-filesystem temporary file + flush/sync + atomic replacement, and
     /// return false on any failure without destroying an existing save. Read,
@@ -10050,7 +10056,7 @@ impl Vm {
                 Value::None
             }
             (0x81, 0x28) => self.sys81_open_stream(api)?,
-            (0x81, 0x29) => self.sys81_close_stream()?,
+            (0x81, 0x29) => self.sys81_close_stream(api)?,
             (0x81, 0x2a) => self.sys81_transfer_stream(api)?,
             (0x81, 0x2b) => self.sys81_seek_stream()?,
             (0x81, 0x2c) => {
@@ -12383,6 +12389,14 @@ impl Vm {
             } else {
                 self.system_encoding()
             };
+            // Graph92:9C can carry literal integers. An unmapped number has
+            // no string to render, so leave it alone instead of printing hex.
+            if (group, id) == (0x92, 0x9c)
+                && let Value::Int(value) = original
+                && self.memory_addr(value as u32) as usize >= self.memory.len()
+            {
+                continue;
+            }
             // Every declared string slot holds a `char *`, including image
             // names. Preserve an integer-computed address of an empty string
             // before descriptor fallback can read adjacent bytes. Pure

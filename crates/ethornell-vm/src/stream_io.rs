@@ -39,7 +39,7 @@ impl Vm {
         let Some(bytes) = bytes else {
             return Ok(Value::Int(3));
         };
-        if mode != 0 && !api.write_file_bytes(&path, &bytes) {
+        if mode != 0 && !api.commit_stream_on_close(&path) && !api.write_file_bytes(&path, &bytes) {
             return Ok(Value::Int(3));
         }
         let handle = self
@@ -52,7 +52,7 @@ impl Vm {
         Ok(Value::Int(0))
     }
 
-    pub(crate) fn sys81_close_stream(&mut self) -> VmResult<Value> {
+    pub(crate) fn sys81_close_stream<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
         let handle = self.pop_int()? as u32;
         let output = self.pop_ptr()?;
         let removed = self
@@ -60,13 +60,17 @@ impl Vm {
             .lock()
             .expect("system81 state poisoned")
             .resource_streams
-            .remove(&handle)
-            .is_some();
-        if !removed {
+            .remove(&handle);
+        let Some(stream) = removed else {
             return Ok(Value::Int(4));
-        }
+        };
+        // A cancelled/empty save must not truncate the previous slot.
+        let committed = stream.mode == 0 || !api.commit_stream_on_close(&stream.path)
+            || (!stream.bytes.is_empty() && api.write_file_bytes(&stream.path, &stream.bytes));
         if output != 0 {
-            self.write_int(output, 2, 1)?;
+            self.write_int(output, 2, if committed { 1 } else { u32::MAX })?;
+        } else if !committed {
+            return Ok(Value::Int(3));
         }
         Ok(Value::Int(0))
     }
@@ -79,13 +83,27 @@ impl Vm {
         if buffer == 0 {
             return self.seek_stream(handle, output, length);
         }
-        let stream = self
-            .system81_shared
-            .lock()
-            .expect("system81 state poisoned")
-            .resource_streams
-            .get(&handle)
-            .cloned();
+        // Append directly to the existing transaction. Don't clone the whole
+        // accumulated file on every transfer. No filesystem work under lock.
+        let shared = self.system81_shared.clone();
+        let mut state = shared.lock().expect("system81 state poisoned");
+        if let Some(stream) = state.resource_streams.get_mut(&handle)
+            && stream.mode != 0 && api.commit_stream_on_close(&stream.path)
+        {
+            let range = self.resolve_range(buffer, length as usize)?;
+            let end = stream.cursor.checked_add(length as usize)
+                .ok_or_else(|| VmError::Runtime("stream write range overflow".into()))?;
+            stream.bytes.resize(stream.bytes.len().max(end), 0);
+            stream.bytes[stream.cursor..end].copy_from_slice(&self.memory[range]);
+            stream.cursor = end;
+            drop(state);
+            if output != 0 {
+                self.write_int(output, 2, if length == 0 { u32::MAX } else { length })?;
+            }
+            return Ok(Value::Int(0));
+        }
+        let stream = state.resource_streams.get(&handle).cloned();
+        drop(state);
         let Some(mut stream) = stream else {
             return Ok(Value::Int(4));
         };
@@ -167,8 +185,12 @@ mod tests {
     struct Files {
         files: BTreeMap<String, Vec<u8>>,
         deny: bool,
+        transactional: bool,
     }
     impl SysApi for Files {
+        fn commit_stream_on_close(&self, _: &str) -> bool {
+            self.transactional
+        }
         fn call_sys(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
             unreachable!()
         }
@@ -211,6 +233,28 @@ mod tests {
         assert_eq!(status, 0);
         vm.read_int(0x1200, 2).unwrap() as i32
     }
+    #[test]
+    fn transactional_stream_publishes_only_on_successful_close() {
+        let (mut vm, mut api) = (Vm::new(), Files::default());
+        api.transactional = true;
+        api.files.insert("BGI.edb".into(), b"previous".to_vec());
+        for deny in [true, false] {
+            api.deny = deny;
+            let h = open(&mut vm, &mut api, 1);
+            for part in [b"one", b"two"] {
+                vm.memory[0x1300..0x1303].copy_from_slice(part);
+                assert_eq!(call(&mut vm, &mut api, 0x2a, ints(&[0x1204, h, 0x1300, 3])), 0);
+                assert_eq!(api.files["BGI.edb"], b"previous");
+            }
+            assert_eq!(call(&mut vm, &mut api, 0x29, ints(&[0x1204, h])), 0);
+            assert_eq!(vm.read_int(0x1204, 2).unwrap(), if deny { u32::MAX } else { 1 });
+        }
+        assert_eq!(api.files["BGI.edb"], b"onetwo");
+        let h = open(&mut vm, &mut api, 1);
+        call(&mut vm, &mut api, 0x29, ints(&[0x1204, h]));
+        assert_eq!(api.files["BGI.edb"], b"onetwo");
+    }
+
     #[test]
     fn stream_create_append_reopen_read_and_completion_statuses() {
         let (mut vm, mut api) = (Vm::new(), Files::default());

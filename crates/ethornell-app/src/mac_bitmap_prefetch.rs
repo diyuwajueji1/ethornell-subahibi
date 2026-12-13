@@ -112,19 +112,19 @@ impl RuntimeTraceApi {
         self.mac_bitmap_prefetch.queue(&self.manager, archive, spec)
     }
 
-    pub(super) fn finish_mac_bitmap_preload(&mut self, key: &PreloadKey) {
+    pub(super) fn finish_mac_bitmap_preload(&mut self, key: &PreloadKey, need_bytes: bool) -> bool {
         let Some(pending) = self.mac_bitmap_prefetch.pending.remove(key) else {
-            return;
+            return false;
         };
         if self.graph_blob_cache.contains_key(key) {
-            return;
+            return false;
         }
         let Pending { archive, name, result } = pending;
         match result.recv().ok().flatten() {
             Some(bitmap) => {
                 let resource = format!("{archive}:{name}");
                 if self.graph_image_dimensions(&resource).is_none() {
-                    let bytes = preload_image_buffer(&bitmap.image, bitmap.format);
+                    let bytes = need_bytes.then(|| preload_image_buffer(&bitmap.image, bitmap.format));
                     let (width, height) = (bitmap.image.width, bitmap.image.height);
                     self.graph_image_formats.insert(resource.clone(), bitmap.format);
                     if let Some(point) = bitmap.embedded_point {
@@ -139,16 +139,21 @@ impl RuntimeTraceApi {
                     {
                         self.register_releasable_archive_recipe(&resource, entry, width, height);
                     }
-                    self.graph_blob_cache.insert(key.clone(), bytes);
-                } else {
+                    if let Some(bytes) = bytes {
+                        self.graph_blob_cache.insert(key.clone(), bytes);
+                    }
+                } else if need_bytes {
                     self.cache_bitmap_preload(&archive, &name);
                 }
                 tracing::debug!(archive, name, "used background bitmap preload");
+                true
             }
             None => {
-                if self.load_graph_image_resource_target(None, &archive, &name) {
+                let loaded = self.load_graph_image_resource_target(None, &archive, &name);
+                if loaded && need_bytes {
                     self.cache_bitmap_preload(&archive, &name);
                 }
+                loaded
             }
         }
     }
@@ -181,12 +186,19 @@ mod tests {
         assert!(api.queue_mac_bitmap_preload("ui.arc", "sample"));
         assert!(!api.graph_images.contains_key("ui.arc:sample"));
         let preload = key("ui.arc", "sample");
-        api.finish_mac_bitmap_preload(&preload);
+        assert!(api.finish_mac_bitmap_preload(&preload, true));
         let decoded = &api.graph_images["ui.arc:sample"];
         assert_eq!((decoded.width, decoded.height), (4, 2));
         assert_eq!(decoded.rgba[0], 77);
         assert!(api.graph_blob_cache.contains_key(&preload));
         drop(api);
+        let mut direct = RuntimeTraceApi::new(ResourceManager::open_game(&root).unwrap());
+        direct.mac_async_bitmap_preload = true;
+        assert!(direct.queue_mac_bitmap_preload("ui.arc", "sample"));
+        assert!(direct.finish_mac_bitmap_preload(&preload, false));
+        assert!(direct.graph_blob_cache.is_empty());
+        assert_eq!(direct.graph_images["ui.arc:sample"].rgba[0], 77);
+        drop(direct);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
