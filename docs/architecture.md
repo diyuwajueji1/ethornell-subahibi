@@ -46,3 +46,9 @@ On macOS (`cfg(all(target_os = "macos", not(feature = "native-gpu")))`), `ethorn
 - **Save Compatibility (`BGI.gdb` vs `.sud`)**:
   - `BGI.gdb` (`BURIKO GDB 3.00`, storing CG/BGM/EXTRA unlocks and read-text flags) shares the same format between Full Voice HD (2018) and 15th Anniversary and can be transferred or merged.
   - Individual `.sud` save slots embed VM bytecode offsets from `scrmain._bp` and are **not** compatible between Full Voice HD (BGI 1.6x) and 15th Anniversary (BGI 2.x compact).
+
+## 7. Standalone macOS `.app` Bundle (`crates/ethornell-app/src/mac_bundle.rs`, `tools/package_macos_app.sh`)
+
+- `ethornell` serves directly as `CFBundleExecutable`, eliminating per-machine C launcher binaries and hardcoded paths.
+- On cold `.app` launch without a CLI path, `mac_bundle::resolve_launch_game_folder` briefly pumps `kAEOpenDocuments` (`odoc`) via `NSAppleEventManager` (catching folders dropped onto the `.app` or Dock icon before `winit` takes over `NSApplicationDelegate`), then checks a per-bundle bookmark in `NSUserDefaults` (preferring `NSURLBookmarkCreationWithSecurityScope` with fallback to a standard persistent bookmark when unsigned/non-sandboxed), and finally falls back to a native `NSOpenPanel` with `.arc` presence validation.
+- Holding `Option (⌥)` at launch or choosing **Change Game Folder…** from the menu bar (`mac_tools.rs`) re-opens `NSOpenPanel` and updates the saved bookmark.

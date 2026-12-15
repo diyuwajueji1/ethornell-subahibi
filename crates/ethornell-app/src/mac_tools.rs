@@ -33,6 +33,12 @@ define_class!(
         }
 
         // SAFETY: Selector matches `NSMenuItem` target/action signature `(id) -> void`.
+        #[unsafe(method(ethornellChangeGameFolder:))]
+        fn menu_change_game_folder(&self, _: &NSObject) {
+            self.change_game_folder();
+        }
+
+        // SAFETY: Selector matches `NSMenuItem` target/action signature `(id) -> void`.
         #[unsafe(method(ethornellInspector:))]
         fn menu_inspector(&self, _: &NSObject) {
             self.toggle_inspector();
@@ -62,6 +68,12 @@ impl MacTools {
                         ",",
                         sel!(ethornellSettings:),
                         NSEventModifierFlags::Command,
+                    ),
+                    (
+                        "Change Game Folder…",
+                        "",
+                        sel!(ethornellChangeGameFolder:),
+                        NSEventModifierFlags::empty(),
                     ),
                     (
                         "Inspector",
@@ -112,6 +124,42 @@ impl MacTools {
             alert.addButtonWithTitle(&NSString::from_str("Done"));
             if alert.runModal() == NSAlertFirstButtonReturn {
                 open_path(path);
+            }
+        });
+    }
+
+    fn change_game_folder(&self) {
+        let Some(chosen) = super::mac_bundle::choose_game_folder_native(
+            "Select a new Subarashiki Hibi / Wonderful Everyday game folder",
+        ) else {
+            return;
+        };
+        let _ = super::mac_bundle::save_game_bookmark(&chosen);
+        let mtm = self.mtm();
+        autoreleasepool(|_| {
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str("Game Folder Updated"));
+            if let Some(bundle) = super::mac_bundle::current_app_bundle_path() {
+                alert.setInformativeText(&NSString::from_str(&format!(
+                    "Default game folder is now:\n{}\n\nRestart to load the new folder?",
+                    chosen.display()
+                )));
+                alert.addButtonWithTitle(&NSString::from_str("Restart Now"));
+                alert.addButtonWithTitle(&NSString::from_str("Later"));
+                if alert.runModal() == NSAlertFirstButtonReturn {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("-n")
+                        .arg(&bundle)
+                        .spawn();
+                    NSApplication::sharedApplication(mtm).terminate(None);
+                }
+            } else {
+                alert.setInformativeText(&NSString::from_str(&format!(
+                    "Default game folder is now:\n{}\n\nRelaunch the app to load the new folder.",
+                    chosen.display()
+                )));
+                alert.addButtonWithTitle(&NSString::from_str("OK"));
+                let _ = alert.runModal();
             }
         });
     }

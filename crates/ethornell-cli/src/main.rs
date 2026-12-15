@@ -35,6 +35,9 @@ struct Cli {
     /// BCS text encoding: auto, sjis, gbk, big5, cp1252, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
     #[arg(long, global = true)]
     text_encoding: Option<ethornell_app::TextEncoding>,
+    /// Bind a default game folder bookmark for macOS .app launches and exit.
+    #[arg(long, value_name = "DIR")]
+    bind_game: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -319,21 +322,24 @@ fn play(
     game: Option<PathBuf>,
     text_encoding: Option<ethornell_app::TextEncoding>,
 ) -> anyhow::Result<()> {
-    let Some(game) = game.or_else(ethornell_app::choose_game_folder) else {
+    let Some(launch_folder) = ethornell_app::resolve_launch_game_folder(game) else {
         return Ok(());
     };
-    let result = GameRoot::new(game).map_err(anyhow::Error::from).and_then(|game_root| {
-        ethornell_app::run(ethornell_app::AppConfig {
-            text_encoding,
-            game_root,
-            trace: false,
-            fail_on_stub: false,
-            force_text_test: false,
-            headless: false,
-            script: None,
-        })
+    let result = GameRoot::new(launch_folder.path().to_path_buf())
         .map_err(anyhow::Error::from)
-    });
+        .and_then(|game_root| {
+            ethornell_app::run(ethornell_app::AppConfig {
+                text_encoding,
+                game_root,
+                trace: false,
+                fail_on_stub: false,
+                force_text_test: false,
+                headless: false,
+                script: None,
+            })
+            .map_err(anyhow::Error::from)
+        });
+    drop(launch_folder);
     if let Err(error) = &result {
         ethornell_app::show_error("Ethornell", &format!("{error:#}"));
     }
@@ -342,7 +348,20 @@ fn play(
 
 fn main() -> anyhow::Result<()> {
     init_tracing();
-    let cli = Cli::parse();
+    // Filter legacy macOS LaunchServices `-psn_0_...` argument when double-clicked as a `.app`.
+    let raw_args = std::env::args_os().filter(|arg| {
+        if cfg!(target_os = "macos") {
+            !arg.to_string_lossy().starts_with("-psn_")
+        } else {
+            true
+        }
+    });
+    let cli = Cli::parse_from(raw_args);
+    if let Some(bind_dir) = cli.bind_game {
+        ethornell_app::bind_default_game_folder(&bind_dir)?;
+        println!("Bound default game folder: {}", bind_dir.display());
+        return Ok(());
+    }
     if cli.game.is_some() && cli.command.is_some() {
         bail!("a game folder and a subcommand cannot be combined");
     }

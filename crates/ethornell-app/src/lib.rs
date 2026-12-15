@@ -423,17 +423,79 @@ pub struct AppConfig {
     pub script: Option<String>,
 }
 
+/// Cross-platform handle to the launched game folder. On macOS this keeps any
+/// security-scoped bookmark access active for the lifetime of the session.
+pub struct LaunchGameFolder {
+    #[cfg(target_os = "macos")]
+    inner: mac_bundle::GameFolderAccess,
+    #[cfg(not(target_os = "macos"))]
+    path: PathBuf,
+}
+
+impl LaunchGameFolder {
+    pub fn path(&self) -> &Path {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.path()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &self.path
+        }
+    }
+}
+
 /// The game folder of a launch without one (a double-click on the program):
 /// asked for with the platform's folder dialog. None when cancelled.
 pub fn choose_game_folder() -> Option<PathBuf> {
-    host_dialog::choose_path(
-        host_dialog::PathDialogMode::Folder,
-        "Choose the game folder (the one with the .arc files)",
-        "",
-        "",
-        &[],
-    )
-    .map(PathBuf::from)
+    #[cfg(target_os = "macos")]
+    {
+        mac_bundle::choose_game_folder_native(
+            "Choose the game folder (the one with the .arc files)",
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        host_dialog::choose_path(
+            host_dialog::PathDialogMode::Folder,
+            "Choose the game folder (the one with the .arc files)",
+            "",
+            "",
+            &[],
+        )
+        .map(PathBuf::from)
+    }
+}
+
+/// Resolve the game folder for an interactive launch (explicit CLI path,
+/// dropped folder on macOS `.app`/Dock, saved Security-Scoped Bookmark, or
+/// native folder picker).
+pub fn resolve_launch_game_folder(cli_game: Option<PathBuf>) -> Option<LaunchGameFolder> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_bundle::resolve_launch_game_folder(cli_game).map(|inner| LaunchGameFolder { inner })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cli_game
+            .or_else(choose_game_folder)
+            .map(|path| LaunchGameFolder { path })
+    }
+}
+
+/// Bind a default game directory bookmark for macOS `.app` launches.
+pub fn bind_default_game_folder(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_bundle::bind_default_game_folder(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(EthornellError::Other(
+            "default game folder bookmarks are only supported on macOS".into(),
+        ))
+    }
 }
 
 /// Reports a startup failure in a dialog, for a launch without a terminal.
@@ -441,6 +503,8 @@ pub fn show_error(title: &str, text: &str) {
     host_dialog::show_text(title, text);
 }
 
+#[cfg(target_os = "macos")]
+mod mac_bundle;
 #[cfg(target_os = "macos")]
 mod mac_storage;
 

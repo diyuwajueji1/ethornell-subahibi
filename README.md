@@ -118,20 +118,20 @@ For furigana only on a Japanese copy, pass `--jp-only` instead of `--tl-game`. U
 
 Place `subahibi_bilingual.tsv` in `<GAME_DIR>` (or `.app/Contents/Resources/`); the engine discovers it automatically.
 
-### 6. Optional: Packaging as a macOS `.app`
+### 6. Packaging as a Standalone macOS `.app`
 
-When wrapping into `/Applications/Subahibi.app`:
-1. Place `ethornell` at `Contents/MacOS/ethornell-macos` and a native Mach-O launcher at `Contents/MacOS/Subahibi` that `execv`s `ethornell-macos "$GAME_DIR"`.
-2. Keep `Contents/Info.plist` minimal (`CFBundleIdentifier`, `CFBundleExecutable`, `NSHighResolutionCapable=true`); put preferences in `<GAME_DIR>/config.toml` rather than `LSEnvironment`.
-3. Ad-hoc sign inside-out without `--deep` on the outer bundle:
+Build once and reuse anywhere — `ethornell` acts directly as `CFBundleExecutable` with no hardcoded-path wrapper:
 
 ```sh
-codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/ethornell-macos"
-codesign --force --sign - --identifier local.subahibi.ethornell "/Applications/Subahibi.app/Contents/MacOS/Subahibi"
-codesign --force --sign - "/Applications/Subahibi.app"
-codesign --verify --deep --strict "/Applications/Subahibi.app"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Subahibi.app"
+tools/package_macos_app.sh \
+  --bin ./target/release/ethornell \
+  --out "/Applications/Subahibi.app"
 ```
+
+- **First launch**: Double-clicking `Subahibi.app` opens a native macOS folder picker (`NSOpenPanel`) to choose your game directory once and remembers it via a bookmark (`NSUserDefaults`, scoped to the app's bundle identifier).
+- **Drag & drop**: Drop any game folder onto `Subahibi.app` (or its Dock icon) to open and remember it.
+- **Switching folders later**: Choose **Change Game Folder…** from the menu bar, or hold `Option (⌥)` while launching the app.
+- **Optional flags**: Pass `--icon AppIcon.icns`, `--bilingual-tsv subahibi_bilingual.tsv`, `--identifier ...`, or `--bind-game "/path/to/Subahibi"` to pre-bind a folder. All gameplay preferences still live in `<GAME_DIR>/config.toml` rather than `Info.plist`.
 
 ---
 
