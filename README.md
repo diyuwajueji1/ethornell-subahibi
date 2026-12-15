@@ -9,7 +9,7 @@ A macOS (Apple Silicon / Metal) fork of [`xmoezzz/ethornell-rs`](https://github.
 ## What This Fork Changes
 
 - **Native Metal 2D backend** (`objc2-metal`) on macOS instead of `wgpu`, with GPU screen filters and single-copy archive texture uploads.
-- **Direct archive movie playback** with optional AVFoundation overrides in `<game_dir>/movies/`.
+- **Direct archive movie playback (default)** with opt-in AVFoundation hardware overrides (`[video] hardware_override = true` in `config.toml`).
 - **Automatic script encoding detection** across Shift-JIS (CP932), UTF-8 (with or without BOM, including mixed UTF-8 BOM + CP932 patches), Windows-1252, GBK, and Big5, with manual override support.
 - **Language-aware CoreText font fallback** across Japanese, Simplified/Traditional Chinese, Latin, Korean, Cyrillic, and symbols, plus automatic filtering of Shift-JIS codepoint-remapped patch fonts (e.g. `SubahibiFont` / `素晴字体`).
 - **Optional non-destructive bilingual + furigana overlay (`Cmd+L`)** driven by an external TSV dictionary, leaving original `.arc` archives and saves untouched.
@@ -55,11 +55,16 @@ Binary output: `./target/release/ethornell`.
 ./target/release/ethornell "/path/to/your/Subahibi"
 ```
 
-### 4. Optional: AVFoundation Movie Overrides
+### 4. Optional: Opt-In AVFoundation Hardware Movie Overrides
 
-The game plays MPEG-1 video and MP2 audio directly from the original `.arc` files. No conversion or FFmpeg installation is required.
+By default, the engine plays the original MPEG-1 video and MP2 audio directly from the `.arc` archives via the built-in software decoder — no conversion, no FFmpeg installation, and no generational re-encoding loss.
 
-If you already have a compatible MP4, put it in `<GAME_DIR>/movies/` with the same base name as the original movie. For example, the player tries `movies/op.mp4` through AVFoundation before opening `op.mpg` from the archive.
+External `.mp4`/`.mov` hardware decoding via Apple AVFoundation is **disabled by default** so existing files in `<GAME_DIR>/movies/` are never picked up unexpectedly. To opt in to hardware-decoded overrides:
+
+1. Enable `[video] hardware_override = true` in `<GAME_DIR>/config.toml` (or pass `ETHORNELL_MAC_AV_MOVIE=1`).
+2. Place compatible `.mp4` (or `.mov`) files in `<GAME_DIR>/movies/` using the lowercase base name of the original movie (e.g. `movies/op.mp4` for `op.mpg`).
+
+When `hardware_override = true`, the engine tries `<GAME_DIR>/movies/<stem>.mp4` (then `<GAME_DIR>/<stem>.mp4`) via AVFoundation first, and automatically falls back to the original `.arc` MPEG-1 stream if an override file is missing or unplayable. When `hardware_override = false` (default), it always decodes the original archive stream directly.
 
 <details>
 <summary>Optional — create HEVC overrides with FFmpeg</summary>
@@ -150,6 +155,9 @@ no_space_skip = true        # holding Space acts as a single press; Ctrl fast-fo
 
 [storage]
 portable = true             # store UserData & BGI.gdb in game directory
+
+[video]
+hardware_override = false   # default false (decode original .arc MPEG-1 directly); set true to prefer <game_dir>/movies/<stem>.mp4 via AVFoundation
 
 [bilingual]
 # dict = "subahibi_bilingual.tsv"

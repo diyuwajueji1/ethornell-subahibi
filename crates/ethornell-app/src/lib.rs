@@ -1298,6 +1298,7 @@ struct RuntimeTraceApi {
     /// onto a window via Graph92:89 (e.g. Subahibi speaker names) is rendered via
     /// the Retina 2x GPU DrawText pipeline instead of blurry 1x CPU pixels.
     retina_window_text: bool,
+    video_hardware_override: bool,
     text_overlay: bilingual::TextOverlay,
     current_scenario_name: Option<String>,
     bitmap_text_overlays: BTreeMap<i32, BitmapTextOverlayRecord>,
@@ -1834,6 +1835,7 @@ impl RuntimeTraceApi {
             no_space_skip: false,
             edge_to_edge: cfg!(target_os = "macos"),
             retina_window_text: false,
+            video_hardware_override: false,
             text_overlay: bilingual::TextOverlay::default(),
             current_scenario_name: None,
             bitmap_text_overlays: BTreeMap::new(),
@@ -2724,7 +2726,7 @@ impl RuntimeTraceApi {
             self.gpu_movie_frame = None;
         }
         #[cfg(target_os = "macos")]
-        let configured = {
+        let configured = if self.video_hardware_override {
             let game_root = game_root_path(&self.manager);
             let mut movie_path = mac_av_movie::resolve_movie_path(&game_root, resource);
             if movie_path.is_none()
@@ -2737,6 +2739,8 @@ impl RuntimeTraceApi {
                     handle, archive.into(), resource.into(), path, volume,
                 ) == 0
             })
+        } else {
+            false
         };
         #[cfg(not(target_os = "macos"))]
         let configured = false;
@@ -11003,6 +11007,7 @@ impl RuntimeEngine {
                 api.edge_to_edge = settings.edge_to_edge;
                 api.no_space_skip = settings.no_space_skip;
                 api.retina_window_text = settings.retina_window_text;
+                api.video_hardware_override = settings.video_hardware_override;
                 let overlay_dict = settings
                     .bilingual_dict_path
                     .as_deref()

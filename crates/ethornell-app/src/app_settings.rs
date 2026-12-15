@@ -49,6 +49,7 @@ pub(crate) struct AppSettings {
     pub(crate) font: Option<String>,
     pub(crate) no_space_skip: bool,
     pub(crate) portable: Option<bool>,
+    pub(crate) video_hardware_override: bool,
     pub(crate) bilingual_dict_path: Option<PathBuf>,
     pub(crate) bilingual_mode: BilingualMode,
     pub(crate) ruby_color_override: Option<[f32; 3]>,
@@ -67,6 +68,7 @@ impl AppSettings {
             font: None,
             no_space_skip: is_subahibi,
             portable: if is_subahibi { Some(true) } else { None },
+            video_hardware_override: false,
             bilingual_dict_path: None,
             bilingual_mode: BilingualMode::Bilingual,
             ruby_color_override: None,
@@ -133,6 +135,12 @@ impl AppSettings {
             }
         }
 
+        if let Some(video) = doc.get("video").and_then(|v| v.as_table_like()) {
+            if let Some(v) = video.get("hardware_override").and_then(|v| v.as_bool()) {
+                self.video_hardware_override = v;
+            }
+        }
+
         if let Some(bi) = doc.get("bilingual").and_then(|v| v.as_table_like()) {
             if let Some(dict) = bi.get("dict").and_then(|v| v.as_str()).map(str::trim) {
                 if !dict.is_empty() {
@@ -175,6 +183,9 @@ impl AppSettings {
         }
         if let Some(v) = parse_bool_env("ETHORNELL_PORTABLE") {
             self.portable = Some(v);
+        }
+        if let Some(v) = parse_bool_env("ETHORNELL_MAC_AV_MOVIE") {
+            self.video_hardware_override = v;
         }
         if let Ok(raw) = std::env::var("ETHORNELL_DIALOGUE_SCALE")
             && let Ok(scale) = raw.trim().parse::<f32>()
@@ -243,6 +254,7 @@ mod tests {
         assert!(s.no_space_skip);
         assert!((s.dialogue_scale - 0.85).abs() < 1e-6);
         assert_eq!(s.portable, Some(true));
+        assert!(!s.video_hardware_override);
 
         let hd = AppSettings::defaults_for_game(is_subahibi_game_id("SubarashikihibiHD"));
         assert!(hd.is_subahibi);
@@ -273,6 +285,9 @@ no_space_skip = false
 [storage]
 portable = false
 
+[video]
+hardware_override = true
+
 [bilingual]
 dict = "dicts/custom.tsv"
 mode = "jp"
@@ -286,6 +301,7 @@ ruby_color = "#225588"
         assert_eq!(s.font.as_deref(), Some("Hiragino Mincho ProN"));
         assert!(!s.no_space_skip);
         assert_eq!(s.portable, Some(false));
+        assert!(s.video_hardware_override);
         assert_eq!(
             s.bilingual_dict_path.as_deref(),
             Some(Path::new("/games/subahibi/dicts/custom.tsv"))

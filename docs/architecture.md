@@ -14,7 +14,8 @@ On macOS (`cfg(all(target_os = "macos", not(feature = "native-gpu")))`), `ethorn
 ## 2. Movie Playback
 
 - All five *Subarashiki Hibi* movies (`op.mpg`, `carsed.mpg`, `fsmile.mpg`, `hill.mpg`, `ed_air.mpg`) in both Full Voice HD (2018) and 15th Anniversary are identical MPEG-1 (`1280×960`, `yuv420p`) + MP2 (`48 kHz`, stereo, `192 kbps`) streams.
-- The engine first looks for a local `.mp4`/`.mov` override and plays it with `AVPlayer` and `AVPlayerItemVideoOutput`. With the original archives alone, it reads the MPEG program stream in bounded chunks. The first pass probes duration and gathers the compressed MP2 soundtrack for the existing streaming audio backend. Rust decodes MPEG-1 video on demand and uploads its YUV420 planes to the existing Metal BT.601 shader.
+- By default (`[video] hardware_override = false`), the engine plays the original `.arc` MPEG-1 + MP2 streams directly in bounded chunks: the first pass probes duration and gathers the compressed MP2 soundtrack for the streaming audio backend, while Rust decodes MPEG-1 video on demand and uploads its YUV420 planes to the Metal BT.601 shader (`movie_yuv_fs`).
+- When `[video] hardware_override = true` is explicitly enabled (or `ETHORNELL_MAC_AV_MOVIE=1`), the engine first looks for a local `.mp4`/`.mov` override (`<game_dir>/movies/<stem>.mp4`, then `<game_dir>/<stem>.mp4`) and plays it with `AVPlayer` and `AVPlayerItemVideoOutput`, falling back to the original archive stream if the override is absent or unplayable.
 - Decoded `CVPixelBufferRef` frames are wrapped in an RAII `CvPixelBuffer` handle and bound directly to Metal textures via `CVMetalTextureCacheCreateTextureFromImage` (`CvMetalTextureCache` / `CvMetalTexture` RAII wrappers in `metal_renderer.rs`), avoiding CPU readback.
 
 ## 3. CoreText Multi-Script Fallback (`crates/ethornell-render/src/apple_font.rs`, `font_fallback.rs`)
