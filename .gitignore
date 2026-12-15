@@ -40,3 +40,8 @@ docs/*
 *.jks
 *.keystore
 *.p12
+
+# Local test artifacts inside ethornell-app
+crates/ethornell-app/BGI.gdb
+crates/ethornell-app/BGI0000.cad
+crates/ethornell-app/.ethornell-platform-store

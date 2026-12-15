@@ -1,8 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-#[cfg(feature = "audio")]
-use crate::audio::{MpaAudioChunk, MpaAudioDecoder};
 use crate::convert::frame_to_rgba_bt601_limited;
 use crate::demux::{Demuxer, Packet, StreamType};
 use crate::error::Result;
@@ -37,8 +35,6 @@ pub enum MpegAvEvent {
 pub struct MpegAvPipeline {
     demux: Demuxer,
     vdec: VideoDecoder,
-    #[cfg(feature = "audio")]
-    adec: MpaAudioDecoder,
 
     pkts: Vec<Packet>,
     pub stash: VecDeque<MpegAvEvent>,
@@ -49,8 +45,6 @@ impl MpegAvPipeline {
         Self {
             demux: Demuxer::new_auto(),
             vdec: VideoDecoder::new(),
-            #[cfg(feature = "audio")]
-            adec: MpaAudioDecoder::new(),
             pkts: Vec::new(),
             stash: VecDeque::new(),
         }
@@ -64,12 +58,6 @@ impl MpegAvPipeline {
     #[inline]
     pub fn video_decoder_mut(&mut self) -> &mut VideoDecoder {
         &mut self.vdec
-    }
-
-    #[cfg(feature = "audio")]
-    #[inline]
-    pub fn audio_decoder_mut(&mut self) -> &mut MpaAudioDecoder {
-        &mut self.adec
     }
 
     pub fn push_with<F>(&mut self, data: &[u8], pts_90k: Option<i64>, mut on_event: F) -> Result<()>
@@ -86,11 +74,7 @@ impl MpegAvPipeline {
         for pkt in local_pkts.drain(..) {
             match pkt.stream_type {
                 StreamType::MpegVideo => self.handle_video_pkt(&pkt, &mut on_event)?,
-                StreamType::MpegAudio => {
-                    #[cfg(feature = "audio")]
-                    self.handle_audio_pkt(&pkt, &mut on_event)?;
-                }
-                StreamType::Unknown => {}
+                StreamType::MpegAudio | StreamType::Unknown => {}
             }
         }
 
@@ -158,32 +142,9 @@ impl MpegAvPipeline {
         }));
         Ok(())
     }
-
-    #[cfg(feature = "audio")]
-    fn handle_audio_pkt<F>(&mut self, pkt: &Packet, on_event: &mut F) -> Result<()>
-    where
-        F: FnMut(MpegAvEvent),
-    {
-        let pts_ms_opt = pkt.pts_90k.map(pts90k_to_ms);
-        self.adec
-            .push_with(&pkt.data, pts_ms_opt, |ch: MpaAudioChunk| {
-                on_event(MpegAvEvent::Audio(MpegAudioF32 {
-                    pts_ms: ch.pts_ms,
-                    sample_rate: ch.sample_rate,
-                    channels: ch.channels,
-                    samples: ch.samples,
-                }))
-            })?;
-        Ok(())
-    }
-}
-
-#[inline]
-fn pts90k_to_ms(v: i64) -> i64 {
-    (v * 1000) / 90000
 }
 
 #[inline]
 fn pts90k_opt_to_ms(v: Option<i64>) -> i64 {
-    v.map(pts90k_to_ms).unwrap_or(0)
+    v.map(|v| (v * 1000) / 90000).unwrap_or(0)
 }
