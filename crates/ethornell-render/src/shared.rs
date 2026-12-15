@@ -242,33 +242,6 @@ pub(crate) fn viewport_to_virtual_point(
         .then_some((virtual_x, virtual_y))
 }
 
-/// A clip rectangle in game coordinates as a surface scissor, cut to the
-/// game frame: nothing is drawn into the letterbox bars.
-#[cfg(test)]
-pub(crate) fn game_clip_to_scissor(
-    clip: [f32; 4],
-    surface_width: f32,
-    surface_height: f32,
-    virtual_width: f32,
-    virtual_height: f32,
-) -> Option<(u32, u32, u32, u32)> {
-    let viewport = presentation_viewport(
-        PresentationScale::Fit,
-        surface_width,
-        surface_height,
-        virtual_width,
-        virtual_height,
-    );
-    game_clip_to_scissor_in(
-        clip,
-        viewport,
-        surface_width,
-        surface_height,
-        virtual_width,
-        virtual_height,
-    )
-}
-
 pub(crate) fn game_clip_to_scissor_in(
     clip: [f32; 4],
     (scale_x, scale_y, offset_x, offset_y): (f32, f32, f32, f32),
@@ -315,26 +288,6 @@ pub(crate) fn viewport_transform(
     let offset_x = (surface_width - virtual_width * scale) * 0.5;
     let offset_y = (surface_height - virtual_height * scale) * 0.5;
     (scale, offset_x, offset_y)
-}
-
-#[cfg(test)]
-pub(crate) fn surface_to_virtual_point(
-    x: f32,
-    y: f32,
-    surface_width: f32,
-    surface_height: f32,
-    virtual_width: f32,
-    virtual_height: f32,
-) -> Option<(f32, f32)> {
-    let (scale, offset_x, offset_y) =
-        viewport_transform(surface_width, surface_height, virtual_width, virtual_height);
-    let virtual_x = (x - offset_x) / scale;
-    let virtual_y = (y - offset_y) / scale;
-    if (0.0..=virtual_width).contains(&virtual_x) && (0.0..=virtual_height).contains(&virtual_y) {
-        Some((virtual_x, virtual_y))
-    } else {
-        None
-    }
 }
 
 /// Loads the text font: the file named by `ETHORNELL_FONT` when it is set

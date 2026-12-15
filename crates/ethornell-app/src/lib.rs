@@ -47,10 +47,6 @@ mod graph_defaults;
 mod graph_effect;
 #[cfg(target_os = "macos")]
 mod streamed_mpeg;
-#[cfg(not(any(target_os = "macos", target_os = "vita", target_os = "horizon")))]
-mod graph_flash;
-#[cfg(any(target_os = "macos", target_os = "vita", target_os = "horizon"))]
-#[path = "graph_flash_console.rs"]
 mod graph_flash;
 mod graph_group;
 mod graph_input;

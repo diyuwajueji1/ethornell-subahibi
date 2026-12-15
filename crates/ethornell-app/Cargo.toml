@@ -48,27 +48,8 @@ objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAlert", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSBundle", "NSData", "NSDate", "NSError", "NSGeometry", "NSRunLoop", "NSString", "NSURL", "NSUserDefaults"] }
 
-[target.'cfg(not(any(target_arch="wasm32",target_os="macos",target_os="vita",target_os="horizon")))'.dependencies.wgpu]
-workspace = true
-features = ["dx12", "metal", "vulkan", "gles", "webgpu"]
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
-workspace = true
-features = ["webgl"]
-
-[target.'cfg(target_os = "vita")'.dependencies]
-vitasdk-sys = { version = "=0.3.3", default-features = false, features = ["SceSysmem_stub", "SceSysmodule_stub", "SceVideodec_stub"] }
-
 [target.'cfg(not(any(target_os="vita",target_os="horizon")))'.dependencies]
 getrandom = "0.3"
-
-[target.'cfg(not(any(target_os="macos",target_os="vita",target_os="horizon")))'.dependencies]
-ruffle_core = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "f64085ef12bd3c01995105c5ca20fee310fc6d87", features = ["default_font", "lzma", "mp3", "aac", "nellymoser"] }
-ruffle_render_wgpu = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "f64085ef12bd3c01995105c5ca20fee310fc6d87" }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
-version = "0.3"
-features = ["wasm_js"]
 
 [dev-dependencies]
 kira.workspace = true

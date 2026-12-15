@@ -16,10 +16,6 @@ pub type TextureId = u64;
 mod metal_renderer;
 #[cfg(all(target_os = "macos", not(feature = "native-gpu")))]
 pub use metal_renderer::{Renderer, ScreenFilter};
-#[cfg(not(any(feature = "native-gpu", target_os = "macos", target_os = "vita", target_os = "horizon")))]
-mod wgpu_renderer;
-#[cfg(not(any(feature = "native-gpu", target_os = "macos", target_os = "vita", target_os = "horizon")))]
-pub use wgpu_renderer::Renderer;
 #[cfg(any(feature = "native-gpu", target_os = "vita", target_os = "horizon"))]
 mod native_gpu;
 #[cfg(any(feature = "native-gpu", target_os = "vita", target_os = "horizon"))]
