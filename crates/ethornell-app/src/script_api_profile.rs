@@ -121,12 +121,7 @@ impl ProfileCache {
     fn write(&self, name: &str, api_set: &str) -> io::Result<()> {
         let contents = format!("api-set = \"{api_set}\"\n");
         let root = match self {
-            Self::Hosted(policy) => {
-                #[cfg(hosted_files)]
-                return policy.write_profile_cache(name, contents.as_bytes());
-                #[cfg(not(hosted_files))]
-                return policy.atomic_write(name, contents.as_bytes());
-            }
+            Self::Hosted(policy) => return policy.atomic_write(name, contents.as_bytes()),
             Self::Desktop(root) => root,
         };
         std::fs::create_dir_all(root)?;

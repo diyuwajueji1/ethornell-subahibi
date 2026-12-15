@@ -32,9 +32,6 @@ mod script_api_profile;
 mod version_graph;
 mod frame_presenter;
 mod presentation;
-/// File roots for hosts without directory descriptors (web, consoles).
-#[cfg(hosted_files)]
-pub use file_policy::hosted as hosted_files;
 mod dc_cache;
 mod dialog_protocol;
 mod graph;
@@ -59,8 +56,6 @@ mod host_dialog;
 mod host_installer;
 pub mod host_runtime;
 mod input_state;
-#[cfg(not(target_os = "macos"))]
-mod mp4_movie;
 #[cfg(target_os = "macos")]
 mod mac_av_movie;
 mod native_background;
@@ -929,29 +924,6 @@ impl MovieBytes {
             Self::LooseFile { len, .. } => *len == 0,
             #[cfg(target_os = "vita")]
             Self::Cdram { len, .. } => *len == 0,
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn probe_mp4(&self) -> bool {
-        self.open_seekable().is_some_and(|input| {
-            mp4_movie::Mp4MovieDecoder::probe(input).unwrap_or(false)
-        })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn open_seekable(&self) -> Option<rff_format::SeekInput> {
-        match self {
-            Self::Heap(_) => Some(Box::new(std::io::Cursor::new(self.clone()))),
-            Self::ArchiveSlice(slice) => Some(Box::new(slice.clone_at_start())),
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::LooseFile { file, len } => Some(Box::new(SharedFileReader {
-                file: std::sync::Arc::clone(file),
-                len: *len,
-                pos: 0,
-            })),
-            #[cfg(target_os = "vita")]
-            Self::Cdram { .. } => Some(Box::new(std::io::Cursor::new(self.clone()))),
         }
     }
 
@@ -2751,15 +2723,7 @@ impl RuntimeTraceApi {
         // Stream uncompressed MP4 containers directly from their archive slice
         // instead of copying them into the 12 MiB MPEG read buffer.
         if let Ok(Some(slice)) = self.manager.open_raw_slice_by_entry(&entry) {
-            #[cfg(target_os = "macos")]
             return Some(MovieBytes::ArchiveSlice(slice));
-            #[cfg(not(target_os = "macos"))]
-            {
-                let movie = MovieBytes::ArchiveSlice(slice);
-                if movie.probe_mp4() {
-                    return Some(movie);
-                }
-            }
         }
         self.movie_read_buffer
             .load_decoded(&self.manager, &entry)

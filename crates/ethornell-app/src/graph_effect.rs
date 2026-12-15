@@ -6,8 +6,6 @@ use na_mpeg2_decoder::{Decoder, Frame, StreamType, frame_to_rgba_bt601_limited, 
 
 use crate::MovieBytes;
 use crate::audio_runtime::{AudioCommand, StreamBytes};
-#[cfg(not(target_os = "macos"))]
-use crate::mp4_movie::Mp4MovieDecoder;
 #[cfg(target_os = "macos")]
 use crate::{mac_av_movie::MacAvMovie, streamed_mpeg::{MpegPackets, MovieReader}};
 
@@ -122,8 +120,6 @@ pub(crate) fn movie_audio_commands(
 #[derive(Debug)]
 struct MovieDecoder {
     source: Option<MovieBytes>,
-    #[cfg(not(target_os = "macos"))]
-    container: Option<Mp4MovieDecoder>,
     #[cfg(target_os = "macos")]
     streamed_mpeg: Option<MpegPackets>,
     packets: Vec<MoviePacket>,
@@ -160,33 +156,6 @@ pub(crate) fn rgba_movie_frame(frame: &Frame) -> DecodedImage {
 
 impl MovieDecoder {
     fn new(source: MovieBytes, _resource: &str) -> Option<Self> {
-        #[cfg(not(target_os = "macos"))]
-        if Mp4MovieDecoder::supports_resource(_resource) || source.probe_mp4() {
-            let mut container = Mp4MovieDecoder::new(source, _resource)?;
-            let duration_ms = container.duration_ms();
-            let frame_interval_ms = 1;
-            let audio_start_ms = container.audio_start_ms();
-            let size = container.size();
-            let audio = container.take_audio();
-            return Some(Self {
-                source: None,
-                container: Some(container),
-                packets: Vec::new(),
-                audio,
-                decoder: Decoder::new(),
-                pending_frames: VecDeque::new(),
-                packet_index: 0,
-                frame_index: None,
-                current_frame: None,
-                audio_start_ms,
-                delivered_index: None,
-                frame_interval_ms,
-                size,
-                duration_ms,
-                flushed: false,
-                failed: false,
-            });
-        }
         #[cfg(target_os = "macos")]
         {
             let input: Option<Box<dyn MovieReader>> = match &source {
@@ -270,8 +239,6 @@ impl MovieDecoder {
             .find_map(|packet| sequence_frame_size(&bytes[packet.range.clone()]));
         Some(Self {
             source: Some(source),
-            #[cfg(not(target_os = "macos"))]
-            container: None,
             #[cfg(target_os = "macos")]
             streamed_mpeg: None,
             packets,
@@ -292,10 +259,6 @@ impl MovieDecoder {
     }
 
     fn reset(&mut self) {
-        #[cfg(not(target_os = "macos"))]
-        if let Some(container) = self.container.as_mut() {
-            container.reset();
-        }
         self.decoder = Decoder::new();
         self.pending_frames.clear();
         self.packet_index = 0;
@@ -314,19 +277,10 @@ impl MovieDecoder {
     }
 
     fn outputs_planar_frames(&self) -> bool {
-        #[cfg(not(target_os = "macos"))]
-        { self.container.is_none() }
-        #[cfg(target_os = "macos")]
-        { true }
+        true
     }
 
     fn frame_at(&mut self, position_ms: i32) -> Option<DecodedImage> {
-        #[cfg(not(target_os = "macos"))]
-        if let Some(container) = self.container.as_mut() {
-            let image = container.frame_at(position_ms);
-            self.frame_index = container.frame_index();
-            return image;
-        }
         let frame = self.yuv_frame_at(position_ms)?;
         Some(rgba_movie_frame(&frame))
     }
@@ -653,17 +607,6 @@ impl GraphEffectRegistry {
             movie.start();
         }
         if let Some(movie) = process.movie.as_mut() {
-            #[cfg(not(target_os = "macos"))]
-            if let Some(container) = movie.container.as_mut()
-                && container.is_pristine_at_start()
-            {
-                // Avoid tearing down the freshly warmed MP4 demuxer/prefetch
-                // worker when invoke() runs immediately after configure_media().
-                container.invalidate_delivery();
-            } else {
-                movie.reset();
-            }
-            #[cfg(target_os = "macos")]
             movie.reset();
         }
         ethornell_vm::GraphEffectInvocation {
@@ -706,17 +649,7 @@ impl GraphEffectRegistry {
             movie.seek_ms(position_ms);
         }
         if let Some(movie) = process.movie.as_mut() {
-            #[cfg(not(target_os = "macos"))]
-            if let Some(container) = movie.container.as_mut() {
-                container.seek_to(position_ms);
-                movie.frame_index = container.frame_index();
-            } else {
-                let _ = movie.frame_at(position_ms);
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = movie.yuv_frame_at(position_ms);
-            }
+            let _ = movie.yuv_frame_at(position_ms);
             // A seek on a running graph renders the sample at the new
             // position again.
             movie.delivered_index = None;
