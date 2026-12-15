@@ -1078,6 +1078,8 @@ impl LazyGraphImage {
 
 #[derive(Clone)]
 pub(crate) struct BitmapTextOverlayRecord {
+    /// The clean background is valid only until the rendered bitmap is edited.
+    rendered_revision: u64,
     pub(crate) clean_bg: DecodedImage,
     pub(crate) text: String,
     pub(crate) x: i32,
@@ -1085,6 +1087,20 @@ pub(crate) struct BitmapTextOverlayRecord {
     pub(crate) size: f32,
     pub(crate) color: [f32; 4],
     pub(crate) shadow: Option<snapshot::TextShadow>,
+}
+
+impl BitmapTextOverlayRecord {
+    fn window_run(&self, x: i32, y: i32, scale: f32) -> Option<WindowTextOverlay> {
+        let text = text_anim::normalize_message_text(&self.text);
+        (!text.is_empty()).then(|| WindowTextOverlay {
+            text,
+            x: x.saturating_add(self.x) as f32,
+            y: y.saturating_add(self.y) as f32,
+            size: (self.size * scale).max(12.0),
+            color: self.color,
+            shadow: self.shadow,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -8397,9 +8413,6 @@ impl RuntimeTraceApi {
     }
 
     fn retain_surface_backing(&mut self, surface_id: i32, bitmap_id: i32) -> bool {
-        let Some(source) = self.graph_bitmap_image(bitmap_id) else {
-            return false;
-        };
         // sub_42B2A0 clears the window's back bitmap (window size) and copies
         // the source at (0, 0) with mode 128, clipped to the window.
         let Some((width, height)) = self.graph_surfaces.get(&surface_id).map(|surface| {
@@ -8410,7 +8423,40 @@ impl RuntimeTraceApi {
         }) else {
             return false;
         };
-        let image = fit_decoded_image_canvas(&source, width, height);
+        // Graph90:86 replaces the whole backing. A config change can bake the
+        // current Graph92:89 name into that bitmap via Graph92:9C. Only lift
+        // text at an existing overlay position, not arbitrary menu labels.
+        let replacement = (|| {
+            if !self.retina_window_text {
+                return None;
+            }
+            let previous = self.window_text_overlays.get(&surface_id)?;
+            let record = self.bitmap_text_overlays.get(&bitmap_id)?;
+            let source = self.resolve_graph_resource(bitmap_id)?;
+            if source.source_rect.is_some()
+                || record.rendered_revision != self.graph_image_revision(&source.key)
+                || (record.clean_bg.width, record.clean_bg.height) != (width, height)
+                || !previous.iter().any(|ov| ov.x == record.x as f32 && ov.y == record.y as f32)
+            {
+                return None;
+            }
+            let run = record.window_run(0, 0, self.dialogue_font_scale)?;
+            Some((record.clean_bg.clone(), run))
+        })();
+        let image = if let Some((clean, run)) = replacement {
+            self.window_text_overlays.insert(surface_id, vec![run]);
+            clean
+        } else {
+            let Some(source) = self.graph_bitmap_image(bitmap_id) else {
+                return false;
+            };
+            self.window_text_overlays.remove(&surface_id);
+            if (source.width, source.height) == (width, height) {
+                source
+            } else {
+                fit_decoded_image_canvas(&source, width, height)
+            }
+        };
         let key = format!("runtime:surface:{surface_id}:backing");
         let dimensions = (image.width, image.height);
         self.store_graph_image(key.clone(), image);
@@ -13575,6 +13621,62 @@ mod input_tests {
         assert_eq!(api.graph_surfaces[&child].parent_surface, None);
         assert!(!api.surface_text_states.contains_key(&parent));
         assert!(!api.surface_text_buffers.contains_key(&parent));
+    }
+
+    #[test]
+    fn retina_window_rebind_replaces_the_baked_name_and_clears_stale_overlays() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.retina_window_text = true;
+        api.dialogue_font_scale = 0.85;
+        let window = api.alloc_window_surface(160, 64).unwrap();
+        let clean = DecodedImage {
+            width: 160,
+            height: 64,
+            rgba: [37, 40, 81, 110].repeat(160 * 64),
+        };
+        let draw = |api: &mut super::RuntimeTraceApi, slot, x, y, name: &str| {
+            let mut args = vec![
+                Value::Int(slot), Value::Int(x), Value::Int(y), Value::Str(name.into()),
+            ];
+            args.extend([0, 0, 0, 0, 0, 38, 100, 0, 0, 0, 0, 2, 5, 5, 0xffffff, 192, 0]
+                .into_iter().map(Value::Int));
+            call_graph(api, 0x92, 0x9c, &mut args).unwrap();
+        };
+        let bind = |api: &mut super::RuntimeTraceApi, slot| {
+            let mut args = vec![Value::Int(window), Value::Int(-1), Value::Int(-1), Value::Int(slot)];
+            call_graph(api, 0x90, 0x86, &mut args).unwrap();
+        };
+
+        // The script normally paints a small name patch onto the window.
+        api.recreate_native_bitmap(20, 130, 46, 2);
+        draw(&mut api, 20, 0, 0, "ざくろ");
+        let mut args = [window, 12, 9, 20, 128, 0].into_iter().map(Value::Int).collect();
+        call_graph(&mut api, 0x92, 0x89, &mut args).unwrap();
+        let normal = api.window_text_overlays[&window][0].clone();
+
+        // CONFIG rebuilds the entire window with the name already in its pixels.
+        api.store_runtime_bitmap(21, clean.clone(), 2);
+        draw(&mut api, 21, 12, 9, "ざくろ");
+        let baked = api.graph_bitmap_image(21).unwrap();
+        assert_ne!(baked, clean);
+        for _ in 0..2 {
+            bind(&mut api, 21);
+            assert!(api.graph_bitmap_image(window).as_ref() == Some(&clean));
+            assert!(api.graph_bitmap_image(21).as_ref() == Some(&baked));
+            let overlays = &api.window_text_overlays[&window];
+            assert_eq!(overlays.len(), 1);
+            let name = &overlays[0];
+            assert_eq!(name.text, normal.text);
+            assert_eq!((name.x, name.y, name.size), (normal.x, normal.y, normal.size));
+        }
+        bind(&mut api, -1);
+        assert!(!api.window_text_overlays.contains_key(&window));
+        api.retina_window_text = false;
+        bind(&mut api, 21);
+        assert!(api.graph_bitmap_image(window).as_ref() == Some(&baked));
+        assert!(!api.window_text_overlays.contains_key(&window));
     }
 
     #[test]
@@ -28176,6 +28278,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     )));
                 }
                 let retained = if source_bitmap == -1 {
+                    self.window_text_overlays.remove(&window);
                     self.graph_resources.remove(&window);
                     self.graph_surfaces.get_mut(&window).is_some_and(|surface| {
                         surface.resource_id = None;
@@ -30423,18 +30526,10 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         let oy = ov.y.round() as i32;
                         !(ox >= x && ox < rect_right && oy >= y && oy < rect_bottom)
                     });
-                    if let Some(overlay) = overlay_record {
-                        let clean_text = text_anim::normalize_message_text(&overlay.text);
-                        if !clean_text.is_empty() {
-                            overlays.push(WindowTextOverlay {
-                                text: clean_text,
-                                x: (x + overlay.x) as f32,
-                                y: (y + overlay.y) as f32,
-                                size: (overlay.size * self.dialogue_font_scale).max(12.0),
-                                color: overlay.color,
-                                shadow: overlay.shadow,
-                            });
-                        }
+                    if let Some(run) = overlay_record
+                        .and_then(|record| record.window_run(x, y, self.dialogue_font_scale))
+                    {
+                        overlays.push(run);
                     }
                 }
                 let message_surface = work_surface.saturating_sub(1);
@@ -30640,9 +30735,14 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 if let (Some(clean_bg), Some(raw_text)) =
                     (pre_text_bg, text.as_deref().filter(|t| !t.is_empty()))
                 {
+                    let rendered_revision = self
+                        .resolve_graph_resource(target)
+                        .map(|resource| self.graph_image_revision(&resource.key))
+                        .unwrap_or_default();
                     self.bitmap_text_overlays.insert(
                         target,
                         BitmapTextOverlayRecord {
+                            rendered_revision,
                             clean_bg,
                             text: raw_text.to_owned(),
                             x,
