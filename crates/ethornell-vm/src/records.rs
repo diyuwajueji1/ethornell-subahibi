@@ -93,18 +93,34 @@ impl Vm {
         if size == 0 {
             return;
         }
-        self.trace_watch_write(ptr, size, 0, "clear_shadow_values");
         let start = self.value_key(ptr);
+        self.clear_shadow_values_with_key(ptr, start, size);
+    }
+
+    pub(crate) fn clear_shadow_values_with_key(&mut self, ptr: u32, start: u32, size: usize) {
+        if size == 0 {
+            return;
+        }
+        self.trace_watch_write(ptr, size, 0, "clear_shadow_values");
         let end = start.saturating_add(size as u32);
-        self.mem_values
-            .extract_if(start..end, |_, _| true)
-            .for_each(drop);
-        self.clear_guest_strings(ptr, size);
+        if !self.mem_values.is_empty() {
+            self.mem_values
+                .extract_if(start..end, |_, _| true)
+                .for_each(drop);
+        }
+        self.clear_guest_strings_range(start, end);
     }
 
     pub(crate) fn clear_guest_strings(&mut self, ptr: u32, size: usize) {
         let start = self.value_key(ptr);
         let end = start.saturating_add(size as u32);
+        self.clear_guest_strings_range(start, end);
+    }
+
+    fn clear_guest_strings_range(&mut self, start: u32, end: u32) {
+        if self.guest_strings.is_empty() {
+            return;
+        }
         if let Some((&previous, &(previous_end, _))) = self.guest_strings.range(..start).next_back()
             && previous_end > start
         {
@@ -996,6 +1012,26 @@ fn read_dcfs_varint(encoded: &[u8], input: &mut usize) -> VmResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_shadow_values_with_key_clears_range_and_preserves_adjacent_values() {
+        let mut vm = Vm::new();
+        for addr in [99, 100, 101, 103, 104, 199, 200, 203, 204] {
+            vm.mem_values.insert(addr, Value::Str(addr.to_string()));
+        }
+        let start = vm.value_key(100);
+        vm.clear_shadow_values_with_key(100, start, 4);
+        assert!(!vm.mem_values.contains_key(&100));
+        assert!(!vm.mem_values.contains_key(&101));
+        assert!(!vm.mem_values.contains_key(&103));
+        let zero_start = vm.value_key(200);
+        vm.clear_shadow_values_with_key(200, zero_start, 0);
+        assert_eq!(vm.mem_values[&200], Value::Str("200".into()));
+        assert_eq!(vm.mem_values[&203], Value::Str("203".into()));
+        for addr in [99, 104, 199, 200, 203, 204] {
+            assert_eq!(vm.mem_values[&addr], Value::Str(addr.to_string()));
+        }
+    }
 
     #[test]
     fn shadow_range_copy_and_clear_preserve_adjacent_values() {

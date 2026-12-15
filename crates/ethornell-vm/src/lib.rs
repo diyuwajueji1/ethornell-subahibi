@@ -7914,13 +7914,14 @@ impl Vm {
     fn write_int(&mut self, ptr: u32, width: u8, value: u32) -> VmResult<()> {
         let size = 1usize << width.min(2);
         let range = self.resolve_write_range(ptr, size)?;
+        let start = range.start as u32;
         let bytes = value.to_le_bytes();
         self.memory[range].copy_from_slice(&bytes[..size]);
         // Raw native writes replace the complete value at this address. A
         // stale Ptr/Str/Func shadow must never survive and override the bytes
         // on a later load2. write_value re-adds a typed shadow after this call
         // when the assigned value itself is tagged.
-        self.clear_shadow_values(ptr, size);
+        self.clear_shadow_values_with_key(ptr, start, size);
         self.trace_watch_write(ptr, size, value, "write_int");
         Ok(())
     }
