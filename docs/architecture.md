@@ -10,6 +10,7 @@ On macOS (`cfg(all(target_os = "macos", not(feature = "native-gpu")))`), `ethorn
 - **In-Flight Tracking & Staging Pool**: `SubmissionTracker` attaches a Metal completion handler (`addCompletedHandler`) per committed command buffer and advances an atomic `completed_id`. `BufferPool` only recycles a staging/vertex slot once `slot.last_submission <= tracker.completed()`, eliminating CPU/GPU overwrite races.
 - **Single-Copy Archive Image Uploads**: Both branches of `update_rgba_with_opaque` (idle `replaceRegion` and in-flight staging-buffer copy + blit) copy `&image.rgba` synchronously before returning. `frame_presenter.rs` can therefore release immutable CPU archive image buffers (`release_uploaded_archive_image`) immediately after upload with no synchronization race.
 - **GPU Screen Filters & Crossfades**: BGI tint/fade/mosaic/mask-wipe filters and sprite crossfades run as fullscreen Metal fragment passes (`screen_filter_fs` in `metal_shaders.metal`) rather than CPU pixel loops.
+- **Glyph Reuse & Memory-Pressure Trimming**: Rasterized glyph bitmaps are cached across incremental typewriter reveal prefixes, and a macOS dispatch memory-pressure listener trims idle Metal staging/vertex buffers when the system reports memory pressure.
 
 ## 2. Movie Playback
 
@@ -37,12 +38,15 @@ On macOS (`cfg(all(target_os = "macos", not(feature = "native-gpu")))`), `ethorn
 ## 5. Text Overlay Boundary & Retina Speaker Box (`crates/ethornell-app/src/bilingual.rs`)
 
 - **Isolated State**: Optional bilingual subtitles and kanji furigana live inside `bilingual::TextOverlay`, stored as a single field on `RuntimeTraceApi`. When no dictionary is loaded or `mode` is `Original`, all overlay queries return `None` / no-ops and core BGI text rendering runs unmodified.
-- **Retina Speaker Box (`Graph92:9C` → `Graph92:89`)**: In *Subahibi*, speaker names are drawn onto a scratch bitmap (`Graph92:9C`) and composited onto the dialogue window (`Graph92:89`). When `retina_window_text` is enabled (macOS default), the engine records the text overlay metadata and draws the speaker name (and optional speaker furigana) through the 2x Retina GPU `DrawText` path instead of blitting 1x CPU pixels.
+- **Retina Speaker Box (`Graph92:9C` → `Graph92:89`)**: In *Subahibi*, speaker names are drawn onto a scratch bitmap (`Graph92:9C`) and composited onto the dialogue window (`Graph92:89`). When `retina_window_text` is enabled (macOS default), the engine records the text overlay metadata and draws the speaker name (and optional speaker furigana) through the 2x Retina GPU `DrawText` path instead of blitting 1x CPU pixels, preserving the active speaker overlay across `Graph90:86` window-skin backing rebinds (such as returning from the CONFIG screen).
 - **Progressive Typewriter Reveal**: Compound kanji furigana and secondary subtitles track `text_runtime.reveal_fraction()` so readings and translations appear in sync with the main dialogue line.
 
 ## 6. Subahibi Profile & Save Format Notes
 
 - **Game Profile (`crates/ethornell-app/src/app_settings.rs`)**: Matching `Subarashikihibi*` from `system.arc:ipl._bp` activates *Subahibi* defaults (config screen layout fix, calibrated volume curve, `0.85` dialogue scale, Space-hold no-skip, portable storage, and auto-discovery of `subahibi_bilingual.tsv`) without relying on `LSEnvironment` variables in `Info.plist`.
+- **Atomic Save Streams & Storage Modes (`crates/ethornell-app/src/mac_storage.rs`, `crates/ethornell-vm/src/stream_io.rs`)**:
+  - Defaults to game-local storage (`[storage] portable = true`) so `BGI.gdb` and `UserData` live inside `<game_dir>`. Setting `portable = false` isolates saves under `~/Library/Application Support/Ethornell/game-<id>` (importing existing game-folder saves once on first switch).
+  - Save streams (`*.sud`, `*.cad`, `*.gdb`) buffer writes and commit atomically on stream close via a sibling temporary file + `sync_all` + `rename`, preventing truncated slots on crashes or forced quits.
 - **Save Compatibility (`BGI.gdb` vs `.sud`)**:
   - `BGI.gdb` (`BURIKO GDB 3.00`, storing CG/BGM/EXTRA unlocks and read-text flags) shares the same format between Full Voice HD (2018) and 15th Anniversary and can be transferred or merged.
   - Individual `.sud` save slots embed VM bytecode offsets from `scrmain._bp` and are **not** compatible between Full Voice HD (BGI 1.6x) and 15th Anniversary (BGI 2.x compact).
@@ -51,4 +55,9 @@ On macOS (`cfg(all(target_os = "macos", not(feature = "native-gpu")))`), `ethorn
 
 - `ethornell` serves directly as `CFBundleExecutable`, eliminating per-machine C launcher binaries and hardcoded paths.
 - On cold `.app` launch without a CLI path, `mac_bundle::resolve_launch_game_folder` briefly pumps `kAEOpenDocuments` (`odoc`) via `NSAppleEventManager` (catching folders dropped onto the `.app` or Dock icon before `winit` takes over `NSApplicationDelegate`), then checks a per-bundle bookmark in `NSUserDefaults` (preferring `NSURLBookmarkCreationWithSecurityScope` with fallback to a standard persistent bookmark when unsigned/non-sandboxed), and finally falls back to a native `NSOpenPanel` with `.arc` presence validation.
-- Holding `Option (⌥)` at launch or choosing **Change Game Folder…** from the menu bar (`mac_tools.rs`) re-opens `NSOpenPanel` and updates the saved bookmark.
+- Holding `Option (⌥)` at launch or choosing **Change Game Folder…** from the menu bar (`mac_tools.rs`) re-opens `NSOpenPanel` and updates the saved bookmark. The menu bar also provides **Save Location…** (`Cmd+,`) and a live runtime/physical-footprint **Inspector** (`Cmd+Option+I`).
+
+## 8. Pruned macOS-Only Crate Layout
+
+- Non-macOS targets and dead subsystems — including `wgpu`, Ruffle Flash git dependencies, software MP4/VP9/AV1/H.264/WMV decoders, SMB/NFS `game-network`, and Android/iOS/Vita/Switch/WASM/Windows/Linux host shells — have been removed from the workspace.
+- `na_mpeg2_decoder` is kept as a minimal `video-only` in-process MPEG-1 crate without optional desktop `wgpu`/`winit` binaries, keeping `Cargo.lock` at 322 crates.io packages with zero external git dependencies.

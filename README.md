@@ -8,14 +8,17 @@ A macOS (Apple Silicon / Metal) fork of [`xmoezzz/ethornell-rs`](https://github.
 
 ## What This Fork Changes
 
-- **Native Metal 2D backend** (`objc2-metal`) on macOS instead of `wgpu`, with GPU screen filters and single-copy archive texture uploads.
-- **Direct archive movie playback (default)** with opt-in AVFoundation hardware overrides (`[video] hardware_override = true` in `config.toml`).
-- **Automatic script encoding detection** across Shift-JIS (CP932), UTF-8 (with or without BOM, including mixed UTF-8 BOM + CP932 patches), Windows-1252, GBK, and Big5, with manual override support.
-- **Language-aware CoreText font fallback** across Japanese, Simplified/Traditional Chinese, Latin, Korean, Cyrillic, and symbols, plus automatic filtering of Shift-JIS codepoint-remapped patch fonts (e.g. `SubahibiFont` / `素晴字体`).
-- **Optional non-destructive bilingual + furigana overlay (`Cmd+L`)** driven by an external TSV dictionary, leaving original `.arc` archives and saves untouched.
+- **Native Metal 2D backend** (`objc2-metal`) on macOS instead of `wgpu`, with GPU screen filters/crossfades, single-copy archive texture uploads, cached glyph bitmaps across typewriter prefixes, and automatic trimming of idle Metal buffers under macOS memory pressure.
+- **Direct archive movie playback (default)** decoding original `.arc` MPEG-1 video + MP2 audio in-process without FFmpeg, with opt-in AVFoundation hardware `.mp4` overrides (`[video] hardware_override = true` in `config.toml`).
+- **Standalone macOS `.app` bundle** (`tools/package_macos_app.sh`): `ethornell` runs directly as `CFBundleExecutable` (no hardcoded C launcher), with a native `NSOpenPanel` first-launch folder picker, per-bundle bookmark persistence, folder drag-and-drop onto the `.app`/Dock icon, and menu bar switching (**Change Game Folder…** or holding `Option (⌥)` at launch).
+- **Game-local atomic saves & storage modes**: Stores saves (`UserData`, `BGI.gdb`, `*.sud`, `*.cad`) in the game folder by default (`[storage] portable = true`) using atomic close-time replacement (temp file + `sync_all` + `rename`), with optional isolated storage under `~/Library/Application Support/Ethornell/game-<id>` (`portable = false`) and active path inspection via `Cmd+,` (**Save Location…**).
+- **Automatic script encoding detection** across Shift-JIS (CP932), UTF-8 (with or without BOM, including mixed UTF-8 BOM + CP932 patches), Windows-1252, GBK, and Big5, with a short-script game-level prior guard and manual `encoding_override` escape hatch.
+- **Language-aware CoreText font fallback** (`CTFontCreateForStringWithLanguage` for Japanese, Simplified/Traditional Chinese, Latin, Korean, Cyrillic, and symbols) with cross-frame font/glyph caching and automatic filtering of Shift-JIS codepoint-remapped patch fonts (e.g. `SubahibiFont` / `素晴字体`).
+- **Optional non-destructive bilingual + furigana overlay (`Cmd+L`)** driven by an external TSV dictionary, with synchronized typewriter reveal and 2x Retina GPU speaker name rendering (`Graph92:9C` / `Graph90:86`) that persists across config-screen backing rebinds while leaving `.arc` archives and saves untouched.
 - **Built-in *Subahibi* defaults & structured `config.toml`**: Auto-detects `Subarashikihibi*` installs and applies config-menu, volume-curve, dialogue-scale, Retina speaker-box, and Space-hold behavior without requiring environment variables in `Info.plist`.
+- **Pruned macOS-only codebase**: Removed `wgpu`, Ruffle Flash git dependencies, non-macOS software MP4/VP9/AV1/H.264/WMV decoders, SMB/NFS network stubs, and Android/iOS/Vita/Switch/WASM/Windows/Linux shells (`Cargo.lock` trimmed from 779 to 322 packages with zero external git dependencies).
 
-For implementation details (Metal staging blits, `CVMetalTextureCache`, `Graph92:9C` speaker routing, CoreText language hints, encoding heuristics, and save formats), see [`docs/architecture.md`](./docs/architecture.md).
+For implementation details (Metal staging blits and memory-pressure trimming, archive MPEG-1 / `CVMetalTextureCache` playback, `Graph92:9C` speaker routing, CoreText language hints, encoding heuristics, atomic save streams, and `.app` bookmark resolution), see [`docs/architecture.md`](./docs/architecture.md).
 
 ---
 
@@ -52,7 +55,11 @@ Binary output: `./target/release/ethornell`.
 ### 3. Launch
 
 ```sh
+# Pass a game folder directly:
 ./target/release/ethornell "/path/to/your/Subahibi"
+
+# Or launch with no arguments to open a bookmarked folder / native macOS folder picker:
+./target/release/ethornell
 ```
 
 ### 4. Optional: Opt-In AVFoundation Hardware Movie Overrides
@@ -154,7 +161,7 @@ retina_window_text = true   # 2x Retina GPU speaker name box (default true on ma
 no_space_skip = true        # holding Space acts as a single press; Ctrl fast-forwards
 
 [storage]
-portable = true             # store UserData & BGI.gdb in game directory
+portable = true             # true (default): store UserData & BGI.gdb in <GAME_DIR>; false: isolate under ~/Library/Application Support/Ethornell/
 
 [video]
 hardware_override = false   # default false (decode original .arc MPEG-1 directly); set true to prefer <game_dir>/movies/<stem>.mp4 via AVFoundation
@@ -165,8 +172,11 @@ mode = "bilingual"          # "bilingual" | "jp" | "original"
 ruby_color = "auto"         # "auto" (#1E4D7B on light / #9CD2FF on dark) or "#RRGGBB"
 ```
 
-**Shortcuts**:
+**Shortcuts & Menu Bar**:
 - `Cmd+L`: Cycle overlay mode live (`Bilingual + Furigana` → `JP + Furigana` → `Original`).
+- `Cmd+,` (**Save Location…**): Show the active save mode and folder (`<GAME_DIR>` vs `~/Library/Application Support/Ethornell/game-<id>`) and open it in Finder.
+- `Cmd+Option+I` (**Inspector**): Toggle the live runtime and physical memory footprint panel.
+- **Change Game Folder…** (App menu) / hold `Option (⌥)` at `.app` launch: Choose a different game folder via `NSOpenPanel` and update the saved bookmark.
 - `Ctrl` (hold): Fast-forward text.
 - `Space` / `Return` / Click: Advance text.
 
